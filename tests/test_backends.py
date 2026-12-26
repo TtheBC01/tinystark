@@ -49,9 +49,11 @@ def has_tinygrad(prover_binary, directory) -> bool:
 
 @pytest.fixture
 def tinygrad_prover(prover_binary, tmp_path, monkeypatch):
-    """The prover's binary, where it was built with the tinygrad backend."""
-    monkeypatch.delenv("TINYSTARK_BACKEND", raising=False)
-    monkeypatch.delenv("TINYSTARK_KERNEL_PACK", raising=False)
+    """The prover's binary, where it was built with the tinygrad backend.
+    These tests are of the CPU's kernels, whatever device the environment
+    names: `tests/test_devices.py` has a card's."""
+    for name in ("TINYSTARK_BACKEND", "TINYSTARK_KERNEL_PACK", "TINYSTARK_DEVICE", "TINYSTARK_DEVICE_PACK"):
+        monkeypatch.delenv(name, raising=False)
     model, _ = a_model()
     st.export(model, (9,)).write(tmp_path / "probe")
     if not has_tinygrad(prover_binary, tmp_path / "probe"):
@@ -61,8 +63,8 @@ def tinygrad_prover(prover_binary, tmp_path, monkeypatch):
 
 @pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
 def test_a_backend_is_chosen_at_setup_and_changes_no_byte(prover_binary, tmp_path, monkeypatch):
-    monkeypatch.delenv("TINYSTARK_BACKEND", raising=False)
-    monkeypatch.delenv("TINYSTARK_KERNEL_PACK", raising=False)
+    for name in ("TINYSTARK_BACKEND", "TINYSTARK_KERNEL_PACK", "TINYSTARK_DEVICE", "TINYSTARK_DEVICE_PACK"):
+        monkeypatch.delenv(name, raising=False)
     model, x = a_model()
     prover = st.Prover(prover_binary)
     description = st.export(model, (9,))

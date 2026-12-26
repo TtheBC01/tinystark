@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 
 use stwo::core::utils::{bit_reverse_index, coset_index_to_circle_domain_index};
 
-use super::secure::{copy_out, in_runs_of, order_of, MIN_SECURE_LOG_ROWS};
+use super::secure::{copy_out, in_runs_of, order_of, MAX_DEVICE_LOG_ROWS, MIN_SECURE_LOG_ROWS};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// A value of the extension field is four of the base field.
@@ -83,9 +83,18 @@ pub struct LookupEntry<'a> {
     pub values: Vec<LookupValue<'a>>,
 }
 
+const FRACTIONS: &str = "column of fractions";
+
 fn block_rows(kernel: &KernelJson, sizes: &[u32], what: &str) -> Result<usize, String> {
     let (name, log_rows) = (&kernel.function, kernel.log_size);
-    if !sizes.contains(&log_rows) || kernel.layer.is_some() {
+    // A device's fractions are for blocks of its own sizes. It has no sums:
+    // a record of one is refused as that when its pack is attached.
+    let fits = if kernel.on_device && what == FRACTIONS {
+        (MIN_SECURE_LOG_ROWS..=MAX_DEVICE_LOG_ROWS).contains(&log_rows)
+    } else {
+        sizes.contains(&log_rows)
+    };
+    if !fits || kernel.layer.is_some() {
         return Err(format!(
             "{name}: no {what} of 2^{log_rows} rows, and none has a layer"
         ));
@@ -96,7 +105,7 @@ fn block_rows(kernel: &KernelJson, sizes: &[u32], what: &str) -> Result<usize, S
 /// What a kernel of fractions' manifest entry is, if it is one this prover
 /// can launch. How many entries it adds up is how many signs it takes.
 pub(super) fn fractions_of(kernel: &KernelJson) -> Result<(Wanted, String), String> {
-    let rows = block_rows(kernel, &BLOCK_LOG_ROWS, "column of fractions")?;
+    let rows = block_rows(kernel, &BLOCK_LOG_ROWS, FRACTIONS)?;
     let name = &kernel.function;
     let entries = kernel
         .arguments
@@ -260,14 +269,17 @@ impl KernelPack {
                 "the column before is not of the {rows} rows of this one"
             ));
         }
-        let log_block = block_log(rows, &BLOCK_LOG_ROWS);
-        let Some(kernel) = self.fractions.get(&(log_block, entries.len())) else {
+        let found = super::secure::block_log(rows, |log_block| {
+            self.fractions.contains_key(&(log_block, entries.len()))
+        });
+        let Some(log_block) = found else {
             return Err(format!(
-                "the kernel pack has no column of {} entries' fractions over 2^{log_block} rows: \
+                "the kernel pack has no column of {} entries' fractions that fits {rows} rows: \
                  write the kernels again",
                 entries.len()
             ));
         };
+        let kernel = &self.fractions[&(log_block, entries.len())];
         let block = 1usize << log_block;
         let signs: Vec<u32> = entries
             .iter()
@@ -328,7 +340,7 @@ impl KernelPack {
             }
         });
         self.lookup_rows[0].fetch_add((rows * entries.len()) as u64, Ordering::Relaxed);
-        Ok(())
+        self.device_done(kernel.on_device(), rows * entries.len())
     }
 
     /// The sum of `column` over its rows: the four coordinates of a value

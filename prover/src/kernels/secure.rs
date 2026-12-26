@@ -22,16 +22,22 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use super::blake2s::lifted;
+use super::cuda;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// The fewest rows a kernel here writes, as a power of two: the proof
 /// library's SIMD backend does these operations only from 2^4 rows up.
 pub const MIN_SECURE_LOG_ROWS: u32 = 4;
 
-/// The rows a kernel does in a call, as powers of two, the largest first. A
-/// column is done in blocks of the largest that fits it: 2^12 rows of the
-/// extension field are 64 kB, inside the cache a core has to itself.
+/// The rows a kernel for the CPU does in a call, as powers of two, the
+/// largest first. A column is done in blocks of the largest that fits it:
+/// 2^12 rows of the extension field are 64 kB, inside the cache a core has
+/// to itself.
 const BLOCK_LOG_ROWS: [u32; 3] = [12, 8, 4];
+
+/// The most rows a kernel for a device does in a launch, as a power of two:
+/// the prover keeps buffers of a block's size for each of its threads.
+pub(super) const MAX_DEVICE_LOG_ROWS: u32 = 22;
 
 /// How many columns a numerators kernel adds in a call, the most first.
 const NUMERATOR_COLUMNS: [usize; 3] = [16, 4, 1];
@@ -75,11 +81,26 @@ impl Fold {
 
 /// A kernel that takes its buffers in an order tinygrad chose.
 pub(super) struct Ordered {
-    address: Shared<*mut c_void>,
+    how: How,
     /// Which of the buffers the driver has each of the function's is, in
     /// the function's own order.
     order: Vec<u8>,
 }
+
+/// Where a kernel runs.
+enum How {
+    /// A function of the pack's library, on the CPU.
+    Function(Shared<*mut c_void>),
+    /// A kernel of a pack for a card: its buffers are sent, and what it
+    /// wrote is fetched.
+    Card(cuda::Kernel),
+}
+
+/// What a run of calls that each read what the one before wrote keeps
+/// between them. On the CPU it is nothing; on a card it is what was written,
+/// which then never leaves the card until the run's last call.
+#[derive(Default)]
+pub(super) struct Chain(cuda::Chain);
 
 impl std::fmt::Debug for Ordered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -121,29 +142,88 @@ impl Ordered {
     pub(super) fn new(address: *mut c_void, order: Vec<u8>) -> Self {
         assert!(matches!(order.len(), 2 | 3 | 4 | 6 | 8 | 18));
         Self {
-            address: Shared(address),
+            how: How::Function(Shared(address)),
             order,
         }
+    }
+
+    /// A kernel of a pack for a card, which reads as many buffers as
+    /// `order` has.
+    pub(super) fn on_card(kernel: cuda::Kernel, order: Vec<u8>) -> Self {
+        assert_eq!(kernel.sizes().len(), order.len() + 1);
+        Self {
+            how: How::Card(kernel),
+            order,
+        }
+    }
+
+    /// Whether the kernel runs on a device other than the CPU.
+    pub(super) const fn on_device(&self) -> bool {
+        matches!(self.how, How::Card(_))
     }
 
     /// Launches the kernel on `inputs`, the buffers in the driver's order.
     ///
     /// # Safety
     ///
-    /// The address is of a function that writes the output and reads as
-    /// many buffers as `order` has, of the sizes its manifest gave. The
-    /// output and every input must be valid for those sizes, and the output
-    /// borrowed uniquely.
+    /// As for [`Ordered::call_in`].
     pub(super) unsafe fn call(&self, output: *mut u32, inputs: &[In]) {
+        // SAFETY: the caller's.
+        unsafe { self.call_in(&mut Chain::default(), output, inputs, true) }
+    }
+
+    /// Launches the kernel on `inputs`, the buffers in the driver's order,
+    /// as one of a run of calls that each read what the one before wrote:
+    /// `last` says that this is the run's last, after which `output` holds
+    /// what was written. Until then it may not: see [`Chain`].
+    ///
+    /// A card's failure is kept by its device, and nothing is written: a
+    /// driver asks [`KernelPack::device_done`] when its calls are made.
+    ///
+    /// # Safety
+    ///
+    /// The kernel writes the output and reads as many buffers as `order`
+    /// has, of the sizes its manifest gave. The output and every input must
+    /// be valid for those sizes, and the output borrowed uniquely.
+    pub(super) unsafe fn call_in(
+        &self,
+        chain: &mut Chain,
+        output: *mut u32,
+        inputs: &[In],
+        last: bool,
+    ) {
         assert_eq!(inputs.len(), self.order.len());
         // What a kernel writes is never what it reads: tinygrad wrote it to
         // be given buffers that do not overlap.
         assert!(inputs.iter().all(|&input| !std::ptr::eq(input, output)));
+        let address = match &self.how {
+            How::Function(address) => address.get(),
+            How::Card(kernel) => {
+                let ordered: Vec<In> = self
+                    .order
+                    .iter()
+                    .map(|&which| inputs[usize::from(which)])
+                    .collect();
+                match cuda::device() {
+                    // SAFETY: the caller's, with the inputs in the
+                    // function's own order.
+                    Ok(device) => unsafe {
+                        if let Err(why) = device.call(kernel, &mut chain.0, output, &ordered, last)
+                        {
+                            device.failed(why);
+                        }
+                    },
+                    // A kernel for a card is only made once the card is
+                    // open.
+                    Err(why) => panic!("a kernel for a card, and no card: {why}"),
+                }
+                return;
+            }
+        };
         let mut a = [std::ptr::null::<u32>(); MAX_INPUTS];
         for (place, &which) in self.order.iter().enumerate() {
             a[place] = inputs[usize::from(which)];
         }
-        let address = self.address.get();
         // SAFETY: the caller's, with the function's type chosen by how many
         // buffers it reads, which `new` holds to these six.
         unsafe {
@@ -195,9 +275,15 @@ pub(super) fn order_of(
 /// prover does and the entry has no layer.
 fn rows_of(kernel: &KernelJson, what: &str) -> Result<usize, String> {
     let (name, log_rows) = (&kernel.function, kernel.log_size);
-    if !BLOCK_LOG_ROWS.contains(&log_rows) || kernel.layer.is_some() {
+    let fits = if kernel.on_device {
+        (MIN_SECURE_LOG_ROWS..=MAX_DEVICE_LOG_ROWS).contains(&log_rows)
+    } else {
+        BLOCK_LOG_ROWS.contains(&log_rows)
+    };
+    if !fits || kernel.layer.is_some() {
         return Err(format!(
-            "{name}: no {what} of 2^{log_rows} rows; they are of 2^4, 2^8 and 2^12, and have no \
+            "{name}: no {what} of 2^{log_rows} rows; for the CPU they are of 2^4, 2^8 and 2^12, \
+             for a device of 2^{MIN_SECURE_LOG_ROWS} to 2^{MAX_DEVICE_LOG_ROWS}, and none has a \
              layer"
         ));
     }
@@ -277,13 +363,14 @@ pub struct QuotientTerm<'a> {
     pub constants: [u32; QUOTIENT_CONSTANTS],
 }
 
-/// The block a column of `rows` rows is done in, as a power of two.
-fn block_log(rows: usize) -> u32 {
-    let log_rows = rows.ilog2();
-    BLOCK_LOG_ROWS
-        .into_iter()
-        .find(|&log_block| log_block <= log_rows)
-        .expect("a column of 16 rows or more")
+/// The block a column of `rows` rows is done in, as a power of two: the
+/// largest that fits it of those `has` a kernel for. A pack for a device
+/// has larger ones than the CPU's, and a column that one of them fits is
+/// done on the device.
+pub(super) fn block_log(rows: usize, has: impl Fn(u32) -> bool) -> Option<u32> {
+    (MIN_SECURE_LOG_ROWS..=rows.ilog2().min(MAX_DEVICE_LOG_ROWS))
+        .rev()
+        .find(|&log_block| has(log_block))
 }
 
 /// `rows` as a number of rows a kernel here can write: a power of two, 16
@@ -404,13 +491,16 @@ impl KernelPack {
                 kind.twiddles(rows)
             ));
         }
-        let log_block = block_log(rows);
-        let Some(kernel) = self.folds.get(&(kind, log_block)) else {
+        let found = block_log(rows, |log_block| {
+            self.folds.contains_key(&(kind, log_block))
+        });
+        let Some(log_block) = found else {
             return Err(format!(
-                "the kernel pack has no fold of {kind:?} into 2^{log_block} rows: write the \
-                 kernels again"
+                "the kernel pack has no fold of {kind:?} that fits {rows} rows: write the kernels \
+                 again"
             ));
         };
+        let kernel = &self.folds[&(kind, log_block)];
         let block = 1usize << log_block;
         let per_block = kind.twiddles(block);
         let out = Shared(folded.map(|column| column.as_mut_ptr()));
@@ -440,7 +530,7 @@ impl KernelPack {
             }
         });
         self.secure_rows[0].fetch_add(rows as u64, Ordering::Relaxed);
-        Ok(())
+        self.device_done(kernel.on_device(), rows)
     }
 
     /// `start` plus each of `columns` times its coefficient, at every row
@@ -476,19 +566,24 @@ impl KernelPack {
                 short.len()
             ));
         }
-        let log_block = block_log(rows);
+        let found = block_log(rows, |log_block| {
+            NUMERATOR_COLUMNS
+                .into_iter()
+                .all(|count| self.numerators.contains_key(&(log_block, count)))
+        });
+        let Some(log_block) = found else {
+            return Err(format!(
+                "the kernel pack has no sums of columns' numerators that fit {rows} rows: write \
+                 the kernels again"
+            ));
+        };
         let block = 1usize << log_block;
         // The columns in groups a kernel takes: sixteens, then fours, then
         // ones.
         let mut groups = Vec::new();
         let mut at = 0;
         for count in NUMERATOR_COLUMNS {
-            let Some(kernel) = self.numerators.get(&(log_block, count)) else {
-                return Err(format!(
-                    "the kernel pack has no sum of {count} columns' numerators over \
-                     2^{log_block} rows: write the kernels again"
-                ));
-            };
+            let kernel = &self.numerators[&(log_block, count)];
             while columns.len() - at >= count {
                 groups.push((kernel, at, count));
                 at += count;
@@ -509,7 +604,8 @@ impl KernelPack {
                     sums[0][c * block..(c + 1) * block].fill(value);
                 }
                 let mut held = 0;
-                for &(kernel, at, count) in &groups {
+                let mut chain = Chain::default();
+                for (group, &(kernel, at, count)) in groups.iter().enumerate() {
                     let (first, second) = sums.split_at_mut(1);
                     let (carry, into) = if held == 0 {
                         (&first[0], &mut second[0])
@@ -527,7 +623,14 @@ impl KernelPack {
                     // of each column, and writes four blocks, which is what
                     // its manifest said and `open` checked: the slices are
                     // of those lengths, and the two sums are two buffers.
-                    unsafe { kernel.call(into.as_mut_ptr(), &inputs[..2 + count]) };
+                    unsafe {
+                        kernel.call_in(
+                            &mut chain,
+                            into.as_mut_ptr(),
+                            &inputs[..2 + count],
+                            group + 1 == groups.len(),
+                        );
+                    }
                     held = 1 - held;
                 }
                 // SAFETY: the block's place in each column is this thread's
@@ -537,7 +640,10 @@ impl KernelPack {
             }
         });
         self.secure_rows[1].fetch_add((rows * columns.len()) as u64, Ordering::Relaxed);
-        Ok(())
+        let on_device = groups
+            .first()
+            .is_some_and(|(kernel, ..)| kernel.on_device());
+        self.device_done(on_device, rows * columns.len())
     }
 
     /// The sum over `terms` of a sample point's numerators, less the
@@ -577,12 +683,13 @@ impl KernelPack {
             }
             log_ratios.push((rows / held).ilog2());
         }
-        let log_block = block_log(rows);
-        let Some(kernel) = self.quotients.get(&log_block) else {
+        let found = block_log(rows, |log_block| self.quotients.contains_key(&log_block));
+        let Some(log_block) = found else {
             return Err(format!(
-                "the kernel pack has no quotient of 2^{log_block} rows: write the kernels again"
+                "the kernel pack has no quotient that fits {rows} rows: write the kernels again"
             ));
         };
+        let kernel = &self.quotients[&log_block];
         let block = 1usize << log_block;
         let out = Shared(quotients.map(|column| column.as_mut_ptr()));
         in_runs(rows / block, rows, threads, |run| {
@@ -595,7 +702,8 @@ impl KernelPack {
                 let rows = block * index..block * (index + 1);
                 sums[0].fill(0);
                 let mut held = 0;
-                for (term, &log_ratio) in terms.iter().zip(&log_ratios) {
+                let mut chain = Chain::default();
+                for (index, (term, &log_ratio)) in terms.iter().zip(&log_ratios).enumerate() {
                     let numerators: [In; COORDINATES] = if log_ratio == 0 {
                         term.numerators.map(|column| column[rows.clone()].as_ptr())
                     } else {
@@ -628,7 +736,14 @@ impl KernelPack {
                     // four blocks, which is what its manifest said and
                     // `open` checked: the slices and the lifted blocks are
                     // of those lengths, and the two sums are two buffers.
-                    unsafe { kernel.call(into.as_mut_ptr(), &inputs) };
+                    unsafe {
+                        kernel.call_in(
+                            &mut chain,
+                            into.as_mut_ptr(),
+                            &inputs,
+                            index + 1 == terms.len(),
+                        );
+                    }
                     held = 1 - held;
                 }
                 // SAFETY: the block's place in each column is this thread's
@@ -638,6 +753,6 @@ impl KernelPack {
             }
         });
         self.secure_rows[2].fetch_add((rows * terms.len()) as u64, Ordering::Relaxed);
-        Ok(())
+        self.device_done(kernel.on_device(), rows * terms.len())
     }
 }

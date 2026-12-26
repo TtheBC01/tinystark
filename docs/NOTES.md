@@ -2919,6 +2919,44 @@ About tinygrad 0.14.0:
 - **`cumsum` over 32 rows is one loop**, each row a sum of the rows up to it picked out by
   comparisons of the two indices. Over many rows it would be a row's work for every row.
 
+## The tinygrad backend, step 8
+
+On 2026-12-25, [step 8](TINYGRAD_BACKEND.md#step-8-built-a-loader-for-a-cuda-card). About
+tinygrad 0.14.0, read and then held to by tests:
+
+- **`CUDARenderer` is made from a `Target` alone**: a device's name and a compute capability
+  such as `sm_86`. Nothing opens a card. Its `compiler` is NVRTC, loaded from the toolkit's
+  library, and `compile` gives PTX as bytes.
+- **A program's launch is `ProgramInfo.global_size` and `local_size`**, three axes each: the
+  groups of threads and the threads of a group, which are CUDA's grid and block.
+  `local_size` is `None` for a kernel with no local axis.
+- **`Opt(OptOps.LOCAL, axis, amount)` after an `UPCAST`** splits the first axis that is left
+  into groups of `amount` threads. It raises `KernelOptError` when `amount` does not divide
+  what tinygrad made of the axis: the circle's fold over 16 rows has axes of 4 and 4, and takes
+  4.
+- **A rendered kernel reads neighbouring values as `uint2` and `uint4`**, through a cast of the
+  buffer's address. An address given to it must be a multiple of that many values from
+  something the driver allocated.
+- **A kernel's function is named in the source once**, after `extern "C" __global__ void
+  __launch_bounds__(n)`: the pack's name for it replaces that one.
+- **The source for CUDA is not the C source**: the same program is `unsigned int` and
+  `unsigned long` there, with `blockIdx` and `threadIdx` for the loops.
+
+About the CUDA driver, 580.196.07:
+
+- **`cuLaunchKernel` takes its arguments as an array of addresses of the arguments**, which it
+  copies before it returns. tinygrad uses the other form, one block of bytes.
+- **What is asked of a context's default stream is done in the order it was asked.** A copy
+  after a launch waits for the launch, and memory given back after a launch can be handed to a
+  later copy.
+- **`cuModuleLoadData` reads an image up to its first zero byte**, and compiles it for the card
+  then. One module for each kernel, loaded when the kernel is first launched, keeps a proof
+  from waiting for kernels it never launches.
+- **`cuCtxCreate_v2`, `cuMemAlloc_v2` and the other `_v2` names** are what the library exports
+  for the functions the header calls by their plain names.
+- **A copy from the card into pages the process has not yet written** is far slower than one
+  into pages it has: the driver takes each page as it comes to it.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),

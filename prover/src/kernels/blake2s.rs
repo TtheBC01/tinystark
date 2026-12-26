@@ -16,11 +16,13 @@
 //! What the kernels compute is held to the proof library's own hashes by
 //! `tests/kernels.rs`, and to its proofs by the prover's tests.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 use stwo::prover::backend::simd::blake2s::IV;
 
+use super::cuda;
+use super::secure::MAX_DEVICE_LOG_ROWS;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared};
 
 // A hash is kept as its 32 bytes, and the kernels work on words: the two are
@@ -28,9 +30,14 @@ use super::{ArgumentJson, KernelJson, KernelPack, Shared};
 #[cfg(not(target_endian = "little"))]
 compile_error!("the tinygrad backend's hashing is written for little-endian machines");
 
-/// The most rows a compression kernel may do in a call, as a power of two:
-/// the prover keeps buffers of a block's size for each of its threads.
+/// The most rows a compression kernel for the CPU may do in a call, as a
+/// power of two: the prover keeps buffers of a block's size for each of its
+/// threads.
 pub const MAX_LOG_ROWS: u32 = 12;
+
+/// The fewest rows a compression kernel for a device does in a launch, as a
+/// power of two: a launch is not for a row or two.
+const MIN_DEVICE_LOG_ROWS: u32 = 4;
 
 /// The fewest rows a thread is started for, as a power of two: a quarter of
 /// a millisecond of hashing, against the tens of microseconds a thread costs
@@ -94,15 +101,31 @@ pub(super) struct Compress {
     pub order: [u8; INPUTS],
 }
 
+/// The compression of a pack for a card, which takes its inputs in the same
+/// way.
+pub(super) struct CardCompress {
+    pub kernel: cuda::Kernel,
+    pub order: [u8; INPUTS],
+}
+
 /// The order a compression kernel takes its inputs in, if its manifest
 /// entry is of a compression this prover can launch.
 pub(super) fn order_of(kernel: &KernelJson) -> Result<[u8; INPUTS], String> {
     let name = &kernel.function;
     let log_rows = kernel.log_size;
-    if log_rows > MAX_LOG_ROWS || kernel.layer.is_some() {
+    let fits = if kernel.on_device {
+        (MIN_DEVICE_LOG_ROWS..=MAX_DEVICE_LOG_ROWS).contains(&log_rows)
+    } else {
+        log_rows <= MAX_LOG_ROWS
+    };
+    if !fits || kernel.layer.is_some() {
+        let sizes = if kernel.on_device {
+            format!("a device's are of 2^{MIN_DEVICE_LOG_ROWS} to 2^{MAX_DEVICE_LOG_ROWS}")
+        } else {
+            format!("the most is 2^{MAX_LOG_ROWS}")
+        };
         return Err(format!(
-            "{name}: no compression of 2^{log_rows} rows; the most is 2^{MAX_LOG_ROWS}, and it \
-             has no layer"
+            "{name}: no compression of 2^{log_rows} rows; {sizes}, and it has no layer"
         ));
     }
     let rows = 1usize << log_rows;
@@ -168,11 +191,69 @@ enum Start<'a> {
     States(&'a [u32], u32),
 }
 
+/// Where a compression reads each of a message's sixteen words for the
+/// block of rows at `at`: a column's own values where they lie, a block of
+/// `words` that the values were gathered into, or nowhere, for a word past
+/// the last column, which is zero. `words` has `cap` rows for each word.
+fn gather(
+    message: &Message,
+    at: usize,
+    block: usize,
+    cap: usize,
+    words: &mut Vec<u32>,
+) -> [Option<*const u32>; BLOCK_WORDS] {
+    let mut sources = [None; BLOCK_WORDS];
+    // Room for what is gathered, made when something first is: a tree of
+    // columns of one size gathers nothing.
+    let gathers = match message {
+        Message::Columns(columns) => columns.iter().any(|(_, log_ratio)| *log_ratio != 0),
+        Message::Pairs(_) => true,
+    };
+    if gathers && words.len() < BLOCK_WORDS * cap {
+        words.resize(BLOCK_WORDS * cap, 0);
+    }
+    match message {
+        Message::Columns(columns) => {
+            for (word, (column, log_ratio)) in columns.iter().enumerate() {
+                sources[word] = Some(if *log_ratio == 0 {
+                    column[at..at + block].as_ptr()
+                } else {
+                    let into = &mut words[word * cap..][..block];
+                    for (row, value) in into.iter_mut().enumerate() {
+                        *value = column[lifted(at + row, *log_ratio)];
+                    }
+                    into.as_ptr()
+                });
+            }
+        }
+        Message::Pairs(pairs) => {
+            // A word of every pair at a time: sixteen passes over a block.
+            let pairs = &pairs[BLOCK_WORDS * at..BLOCK_WORDS * (at + block)];
+            let (pairs, _) = pairs.as_chunks::<BLOCK_WORDS>();
+            for (word, source) in sources.iter_mut().enumerate() {
+                let into = &mut words[word * cap..][..block];
+                for (value, pair) in into.iter_mut().zip(pairs) {
+                    *value = pair[word];
+                }
+                *source = Some(into.as_ptr());
+            }
+        }
+    }
+    sources
+}
+
 impl KernelPack {
     /// How many rows the pack's compression kernels do in a call, as powers
     /// of two.
     pub fn blake2s_log_rows(&self) -> Vec<u32> {
         self.compress.keys().copied().collect()
+    }
+
+    /// How many rows a device's compression kernels do in a launch, as
+    /// powers of two: none, for a pack with no device or with a device that
+    /// is sent no hashing.
+    pub fn device_blake2s_log_rows(&self) -> Vec<u32> {
+        self.device_compress.keys().copied().collect()
     }
 
     /// Whether the pack can hash: it has the compression for a single row,
@@ -208,13 +289,15 @@ impl KernelPack {
     /// at `out`.
     ///
     /// A block goes through every step before the next block is begun, so
-    /// that its states stay in the cache of the core that has them.
+    /// that its states stay in the cache of the core that has them, or on
+    /// the device that has them: a block that a device's kernel fits is
+    /// done there, and its states leave the device once, when it is done.
     ///
     /// # Safety
     ///
     /// `out` must be good for writing `8 * rows` words, which nothing else
     /// reads or writes during the call. They need not be initialized, and
-    /// all of them are written.
+    /// all of them are written unless an error is returned.
     unsafe fn hash_rows(
         &self,
         rows: usize,
@@ -222,7 +305,7 @@ impl KernelPack {
         steps: &[Step],
         out: *mut u32,
         threads: usize,
-    ) {
+    ) -> Result<(), String> {
         assert!(!steps.is_empty() && self.has_blake2s());
         match start {
             Start::Initial => {}
@@ -246,22 +329,53 @@ impl KernelPack {
             self.compressions[usize::from(of_pairs)].fetch_add(rows as u64, Ordering::Relaxed);
         }
         let largest = *self.compress.keys().next_back().expect("checked above");
-        let cap = 1usize << largest;
+        // The largest block of these rows: the CPU's, or a device's that
+        // fits them.
+        let of_card = |left: usize| self.device_compress.range(..=left.ilog2()).next_back();
+        let cpu_cap = 1usize << largest;
+        let cap = of_card(rows).map_or(cpu_cap, |(&log_rows, _)| cpu_cap.max(1 << log_rows));
+        let on_card = AtomicU64::new(0);
         let out = Shared(out);
         // The rows `from..to`, on the calling thread.
-        let work = |from: usize, to: usize| {
+        let work = |from: usize, to: usize| -> Result<(), String> {
             let out = out.get();
-            let mut words = vec![0u32; BLOCK_WORDS * cap];
-            let mut words: Vec<&mut [u32]> = words.chunks_exact_mut(cap).collect();
-            let zeros = vec![0u32; cap];
+            // A block of each of a message's sixteen words, for those that
+            // are gathered: made when the first is.
+            let mut words: Vec<u32> = Vec::new();
+            let mut lifted_states: Vec<u32> = Vec::new();
+            let zeros = vec![0u32; cpu_cap];
             let initial = match start {
-                Start::Initial => INITIAL_STATE.repeat(cap),
+                Start::Initial => INITIAL_STATE.repeat(cpu_cap),
                 Start::States(..) => Vec::new(),
             };
             // Two blocks of states, written in turn between the steps.
-            let mut spare = [vec![0u32; STATE_WORDS * cap], vec![0u32; STATE_WORDS * cap]];
+            let mut spare = [
+                vec![0u32; STATE_WORDS * cpu_cap],
+                vec![0u32; STATE_WORDS * cpu_cap],
+            ];
             let mut at = from;
             while at < to {
+                if let Some((&log_rows, compress)) = of_card(to - at) {
+                    let block = 1usize << log_rows;
+                    // SAFETY: the caller's: the block's states are inside
+                    // the `8 * rows` words at `out`, and are this thread's.
+                    unsafe {
+                        Self::card_block(
+                            compress,
+                            at,
+                            block,
+                            cap,
+                            start,
+                            steps,
+                            out,
+                            &mut words,
+                            &mut lifted_states,
+                        )?;
+                    }
+                    on_card.fetch_add((block * steps.len()) as u64, Ordering::Relaxed);
+                    at += block;
+                    continue;
+                }
                 let log_rows = *self
                     .compress
                     .range(..=(to - at).ilog2())
@@ -289,31 +403,10 @@ impl KernelPack {
                 for (index, step) in steps.iter().enumerate() {
                     let mut inputs = [zeros.as_ptr(); INPUTS];
                     inputs[STATE] = state;
-                    match &step.message {
-                        Message::Columns(columns) => {
-                            for (word, (column, log_ratio)) in columns.iter().enumerate() {
-                                inputs[1 + word] = if *log_ratio == 0 {
-                                    column[at..at + block].as_ptr()
-                                } else {
-                                    let into = &mut words[word][..block];
-                                    for (row, value) in into.iter_mut().enumerate() {
-                                        *value = column[lifted(at + row, *log_ratio)];
-                                    }
-                                    into.as_ptr()
-                                };
-                            }
-                        }
-                        Message::Pairs(pairs) => {
-                            // A word of every pair at a time: sixteen
-                            // passes over a block that is in the cache.
-                            let pairs = &pairs[BLOCK_WORDS * at..BLOCK_WORDS * (at + block)];
-                            let (pairs, _) = pairs.as_chunks::<BLOCK_WORDS>();
-                            for (word, column) in words.iter_mut().enumerate() {
-                                for (value, pair) in column[..block].iter_mut().zip(pairs) {
-                                    *value = pair[word];
-                                }
-                                inputs[1 + word] = column.as_ptr();
-                            }
+                    let gathered = gather(&step.message, at, block, cap, &mut words);
+                    for (word, source) in gathered.into_iter().enumerate() {
+                        if let Some(source) = source {
+                            inputs[1 + word] = source;
                         }
                     }
                     let parameters = [step.counter, if step.last { u32::MAX } else { 0 }];
@@ -350,20 +443,141 @@ impl KernelPack {
                 }
                 at += block;
             }
+            Ok(())
         };
         // A thread is worth its starting only for a few thousand rows.
         let workers = threads.min(rows >> THREAD_LOG_ROWS).max(1);
-        if workers == 1 {
-            work(0, rows);
-            return;
-        }
-        let each = rows.div_ceil(workers).next_multiple_of(cap);
-        std::thread::scope(|scope| {
-            for from in (0..rows).step_by(each) {
-                let work = &work;
-                scope.spawn(move || work(from, (from + each).min(rows)));
+        let done = if workers == 1 {
+            work(0, rows)
+        } else {
+            let each = rows.div_ceil(workers).next_multiple_of(cap);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..rows)
+                    .step_by(each)
+                    .map(|from| {
+                        let work = &work;
+                        scope.spawn(move || work(from, (from + each).min(rows)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .try_for_each(|handle| handle.join().expect("a kernel's thread panicked"))
+            })
+        };
+        let on_card = on_card.load(Ordering::Relaxed);
+        self.device_work.fetch_add(on_card, Ordering::Relaxed);
+        done
+    }
+
+    /// One block of rows through every step, on a card: the states stay
+    /// there from the first compression to the last, and each step's
+    /// message is sent as it is come to.
+    ///
+    /// # Safety
+    ///
+    /// `out` is good for writing the block's `8 * block` words from its
+    /// word `8 * at` on, which are this thread's.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn card_block(
+        compress: &CardCompress,
+        at: usize,
+        block: usize,
+        cap: usize,
+        start: &Start,
+        steps: &[Step],
+        out: *mut u32,
+        words: &mut Vec<u32>,
+        lifted_states: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        let card = cuda::device()?;
+        // Two blocks of states, written in turn, a block of each of the
+        // sixteen words, and the two parameters.
+        const MESSAGE: usize = 2;
+        const GIVEN: usize = MESSAGE + BLOCK_WORDS;
+        let mut held: Vec<cuda::Buffer> = Vec::with_capacity(GIVEN + 1);
+        let done = (|| -> Result<(), String> {
+            if let Start::States(states, log_ratio) = start {
+                lifted_states.resize(STATE_WORDS * block, 0);
+                for (row, into) in lifted_states.chunks_exact_mut(STATE_WORDS).enumerate() {
+                    let source = STATE_WORDS * lifted(at + row, *log_ratio);
+                    into.copy_from_slice(&states[source..source + STATE_WORDS]);
+                }
             }
-        });
+            {
+                let mut session = card.session()?;
+                for words in [STATE_WORDS * block, STATE_WORDS * block] {
+                    held.push(session.buffer(words)?);
+                }
+                for _ in 0..BLOCK_WORDS {
+                    held.push(session.buffer(block)?);
+                }
+                held.push(session.buffer(2)?);
+                if matches!(start, Start::States(..)) {
+                    session.send(&held[0], 0, lifted_states)?;
+                }
+            }
+            // Which of the two blocks of states holds them: neither, before
+            // the first step of a new hash.
+            let mut state: Option<usize> = match start {
+                Start::Initial => None,
+                Start::States(..) => Some(0),
+            };
+            for (index, step) in steps.iter().enumerate() {
+                // Gathered before the card is taken: other threads' blocks
+                // are sent meanwhile.
+                let gathered = gather(&step.message, at, block, cap, words);
+                let mut session = card.session()?;
+                let zeros = session.constant("zeros", block, || vec![0; block])?;
+                let from = match state {
+                    Some(which) => held[which].at(0),
+                    None => session.constant(
+                        "the state a hash starts from",
+                        STATE_WORDS * block,
+                        || INITIAL_STATE.repeat(block),
+                    )?,
+                };
+                for (word, source) in gathered.iter().enumerate() {
+                    if let Some(source) = source {
+                        // SAFETY: `gather` gives a block of each word it
+                        // gives: of a column's own values, or of `words`.
+                        unsafe { session.send_from(&held[MESSAGE + word], 0, *source, block)? };
+                    }
+                }
+                let parameters = [step.counter, if step.last { u32::MAX } else { 0 }];
+                session.send(&held[GIVEN], 0, &parameters)?;
+                let target = state.map_or(0, |which| 1 - which);
+                let mut addresses = vec![held[target].at(0)];
+                addresses.extend(compress.order.iter().map(|&which| match which as usize {
+                    STATE => from,
+                    PARAMETERS => held[GIVEN].at(0),
+                    word => match gathered[word - 1] {
+                        Some(_) => held[MESSAGE + word - 1].at(0),
+                        None => zeros,
+                    },
+                }));
+                session.launch(&compress.kernel, &addresses)?;
+                state = Some(target);
+                if index + 1 == steps.len() {
+                    // SAFETY: the caller's.
+                    unsafe {
+                        session.fetch_into(
+                            &held[target],
+                            0,
+                            out.add(STATE_WORDS * at),
+                            STATE_WORDS * block,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if !held.is_empty() {
+            let mut session = card.session()?;
+            for buffer in held {
+                session.release(buffer);
+            }
+        }
+        done
     }
 
     /// [`KernelPack::hash_rows`] into a new vector of hashes.
@@ -373,7 +587,7 @@ impl KernelPack {
         start: &Start,
         steps: &[Step],
         threads: usize,
-    ) -> Vec<Blake2sHash> {
+    ) -> Result<Vec<Blake2sHash>, String> {
         const {
             assert!(std::mem::size_of::<Blake2sHash>() == STATE_WORDS * 4);
             assert!(std::mem::align_of::<Blake2sHash>() >= std::mem::align_of::<u32>());
@@ -390,10 +604,10 @@ impl KernelPack {
                 steps,
                 hashes.as_mut_ptr().cast::<u32>(),
                 threads,
-            );
+            )?;
             hashes.set_len(rows);
         }
-        hashes
+        Ok(hashes)
     }
 
     /// The proof library's lifted leaves: for each of the
@@ -428,7 +642,7 @@ impl KernelPack {
                 counter: 0,
                 last: true,
             };
-            return Ok(self.hashes(1, &Start::Initial, &[step], 1));
+            return self.hashes(1, &Start::Initial, &[step], 1);
         }
         if lifting_log_size >= usize::BITS - 4 {
             return Err(format!("2^{lifting_log_size} leaves are too many"));
@@ -487,13 +701,13 @@ impl KernelPack {
             };
             let rows = 1usize << log_rows;
             if first + run == chunks.len() && log_rows == lifting_log_size {
-                return Ok(self.hashes(rows, &start, &steps, threads));
+                return self.hashes(rows, &start, &steps, threads);
             }
             let mut next: Vec<u32> = Vec::with_capacity(STATE_WORDS * rows);
             // SAFETY: room for `8 * rows` words, all written before the
             // length says so.
             unsafe {
-                self.hash_rows(rows, &start, &steps, next.as_mut_ptr(), threads);
+                self.hash_rows(rows, &start, &steps, next.as_mut_ptr(), threads)?;
                 next.set_len(STATE_WORDS * rows);
             }
             states = next;
@@ -551,6 +765,6 @@ impl KernelPack {
             counter: BLOCK_BYTES as u32,
             last: true,
         };
-        Ok(self.hashes(layer.len() / 2, &Start::Initial, &[step], threads))
+        self.hashes(layer.len() / 2, &Start::Initial, &[step], threads)
     }
 }

@@ -45,13 +45,13 @@ fn a_manifest_that_is_not_this_provers_is_refused() {
             "device",
             "\"device\": \"CPU\"",
             "\"device\": \"CUDA\"",
-            "runs C for the CPU",
+            "the pack a prover opens first is C for the CPU",
         ),
         (
             "language",
             "\"language\": \"C\"",
             "\"language\": \"PTX\"",
-            "runs C for the CPU",
+            "the pack a prover opens first is C for the CPU",
         ),
         (
             "operation",
@@ -370,7 +370,7 @@ fn a_source_that_is_not_the_manifests_is_refused() {
         replaced("Not to be edited", "Not to be edited!"),
         false,
     );
-    assert!(refusal(&dir).contains("not the source its manifest was written for"));
+    assert!(refusal(&dir).contains("not the file its manifest was written for"));
     // Cut short.
     let dir = changed_pack(
         "short",
@@ -378,7 +378,7 @@ fn a_source_that_is_not_the_manifests_is_refused() {
         |text| text[..text.len() / 2].to_string(),
         false,
     );
-    assert!(refusal(&dir).contains("not the source its manifest was written for"));
+    assert!(refusal(&dir).contains("not the file its manifest was written for"));
     // No source at all.
     let dir = changed_pack("gone", same, same, false);
     std::fs::remove_file(dir.join("kernels.c")).unwrap();

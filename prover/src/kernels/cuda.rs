@@ -1,0 +1,748 @@
+//! A CUDA card, for the kernels tinygrad wrote for one.
+//!
+//! This is the whole of what the prover needs of a card: open the driver,
+//! make a context, load a kernel's image, hold memory, copy to it and from
+//! it, and launch. The driver is NVIDIA's own library, `libcuda.so.1`, which
+//! a machine with a card has. It is opened through the system's loader when
+//! a pack for CUDA is opened, and its functions are declared here by hand: a
+//! crate for them would be a new dependency for two dozen lines. The prover
+//! needs no CUDA toolkit and no compiler: a pack holds each kernel as the
+//! PTX that tinygrad had NVRTC make of it, and the driver compiles that for
+//! the card it finds.
+//!
+//! **Columns stay in the prover's own memory.** A kernel's inputs are sent,
+//! it is launched, and what it wrote is fetched: a launch at a time, one
+//! thread at a time. So a card smaller than a proof is no obstacle, and
+//! nothing here knows what a column is.
+//!
+//! **A kernel's image is code**, as a C pack's source is: loading it runs it
+//! on the card with the prover's rights there.
+
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use super::loader::Library;
+
+/// The driver's library, by the name the system's loader finds it under.
+const DRIVER: &str = "libcuda.so.1";
+
+/// The most memory of the card that buffers no launch is using may hold: a
+/// launch's buffers are kept for the next launch of the same sizes, and
+/// freed when they are more than this.
+const SPARE_BYTES: usize = 1 << 30;
+
+type Status = c_int;
+type Context = *mut c_void;
+type Module = *mut c_void;
+type Function = *mut c_void;
+/// An address in the card's memory.
+pub(super) type Address = u64;
+
+/// The driver's launch: a function, how many groups of threads along three
+/// axes and how many threads in a group, the shared memory of a group, a
+/// stream, and the kernel's arguments two ways, of which the first is used.
+type Launch = unsafe extern "C" fn(
+    Function,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    *mut c_void,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> Status;
+
+/// The driver's functions, each with the name it has in the library and the
+/// type the driver's header declares it with.
+macro_rules! driver {
+    ($($field:ident: $name:literal, $type:ty;)*) => {
+        struct Driver {
+            $($field: $type,)*
+            // Dropped last: the functions above are the library's.
+            _library: Library,
+        }
+
+        impl Driver {
+            fn open() -> Result<Self, String> {
+                let library = Library::named(DRIVER).map_err(|why| {
+                    format!(
+                        "{why}. The kernels for CUDA need NVIDIA's driver, which has that library"
+                    )
+                })?;
+                Ok(Self {
+                    // SAFETY, for each: the address is of the driver's
+                    // function of this name, whose type is the one given
+                    // beside the name.
+                    $($field: unsafe {
+                        std::mem::transmute::<*mut c_void, $type>(library.function($name)?)
+                    },)*
+                    _library: library,
+                })
+            }
+        }
+    };
+}
+
+driver! {
+    init: "cuInit", unsafe extern "C" fn(c_uint) -> Status;
+    device_get: "cuDeviceGet", unsafe extern "C" fn(*mut c_int, c_int) -> Status;
+    device_get_name: "cuDeviceGetName", unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Status;
+    device_compute_capability: "cuDeviceComputeCapability", unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> Status;
+    ctx_create: "cuCtxCreate_v2", unsafe extern "C" fn(*mut Context, c_uint, c_int) -> Status;
+    ctx_set_current: "cuCtxSetCurrent", unsafe extern "C" fn(Context) -> Status;
+    ctx_synchronize: "cuCtxSynchronize", unsafe extern "C" fn() -> Status;
+    module_load_data: "cuModuleLoadData", unsafe extern "C" fn(*mut Module, *const c_void) -> Status;
+    module_get_function: "cuModuleGetFunction", unsafe extern "C" fn(*mut Function, Module, *const c_char) -> Status;
+    module_unload: "cuModuleUnload", unsafe extern "C" fn(Module) -> Status;
+    mem_alloc: "cuMemAlloc_v2", unsafe extern "C" fn(*mut Address, usize) -> Status;
+    mem_free: "cuMemFree_v2", unsafe extern "C" fn(Address) -> Status;
+    mem_get_info: "cuMemGetInfo_v2", unsafe extern "C" fn(*mut usize, *mut usize) -> Status;
+    memcpy_to: "cuMemcpyHtoD_v2", unsafe extern "C" fn(Address, *const c_void, usize) -> Status;
+    memcpy_from: "cuMemcpyDtoH_v2", unsafe extern "C" fn(*mut c_void, Address, usize) -> Status;
+    launch_kernel: "cuLaunchKernel", Launch;
+    get_error_string: "cuGetErrorString", unsafe extern "C" fn(Status, *mut *const c_char) -> Status;
+}
+
+impl Driver {
+    /// `status` as a result, with the driver's words for what went wrong.
+    fn check(&self, status: Status, doing: &str) -> Result<(), String> {
+        if status == 0 {
+            return Ok(());
+        }
+        let mut text: *const c_char = std::ptr::null();
+        // SAFETY: the driver writes the address of a string of its own, good
+        // for as long as the library is open, or leaves it null.
+        let said = unsafe {
+            (self.get_error_string)(status, &mut text);
+            if text.is_null() {
+                "an error it has no words for".into()
+            } else {
+                CStr::from_ptr(text).to_string_lossy().into_owned()
+            }
+        };
+        Err(format!("CUDA, {doing}: {said} (status {status})"))
+    }
+}
+
+/// What is kept of the card between launches.
+struct State {
+    /// Buffers no launch is using, by their size in bytes.
+    spare: BTreeMap<usize, Vec<Address>>,
+    spare_bytes: usize,
+    /// Values that are the same for every launch, sent once and kept for as
+    /// long as the process runs: by what they are and how many words.
+    constants: BTreeMap<(&'static str, usize), Address>,
+}
+
+/// A card with a context of the prover's on it.
+pub(super) struct Device {
+    driver: Driver,
+    context: super::Shared<Context>,
+    name: String,
+    /// The card's compute capability, as the compiler names it: 86 for 8.6.
+    capability: u32,
+    state: Mutex<State>,
+    /// What went wrong in a launch whose caller could not be told.
+    failure: Mutex<Option<String>>,
+    launches: AtomicU64,
+    sent: AtomicU64,
+    fetched: AtomicU64,
+    /// Nanoseconds in the driver's copies to the card, and in its copies
+    /// from it: a copy from the card waits for the kernels launched before
+    /// it, so their running is in the second.
+    sending: AtomicU64,
+    fetching: AtomicU64,
+}
+
+// SAFETY: a context may be used from any thread that has made it current,
+// which every [`Session`] does first, and the driver's functions may be
+// called from any thread. What is not the driver's is behind mutexes.
+unsafe impl Send for Device {}
+// SAFETY: as above.
+unsafe impl Sync for Device {}
+
+static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
+
+/// The machine's first card, with the context this process uses it through,
+/// made the first time it is asked for and kept until the process ends.
+pub(super) fn device() -> Result<&'static Device, String> {
+    DEVICE
+        .get_or_init(Device::open)
+        .as_ref()
+        .map_err(|why| why.clone())
+}
+
+impl Device {
+    fn open() -> Result<Self, String> {
+        let driver = Driver::open()?;
+        let (mut card, mut context): (c_int, Context) = (0, std::ptr::null_mut());
+        let (mut major, mut minor): (c_int, c_int) = (0, 0);
+        let mut name = [0 as c_char; 128];
+        // SAFETY: each call is given places of the types the driver's header
+        // says it writes, which outlive the call; the name's place is given
+        // with its length, and the driver ends what it writes with a zero.
+        let name = unsafe {
+            driver.check((driver.init)(0), "starting the driver")?;
+            driver.check((driver.device_get)(&mut card, 0), "finding a card")?;
+            driver.check(
+                (driver.device_compute_capability)(&mut major, &mut minor, card),
+                "asking the card what it is",
+            )?;
+            driver.check(
+                (driver.device_get_name)(name.as_mut_ptr(), name.len() as c_int - 1, card),
+                "asking the card its name",
+            )?;
+            driver.check(
+                (driver.ctx_create)(&mut context, 0, card),
+                "making a context on the card",
+            )?;
+            CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned()
+        };
+        Ok(Self {
+            driver,
+            context: super::Shared(context),
+            name,
+            capability: (major * 10 + minor) as u32,
+            state: Mutex::new(State {
+                spare: BTreeMap::new(),
+                spare_bytes: 0,
+                constants: BTreeMap::new(),
+            }),
+            failure: Mutex::new(None),
+            launches: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
+            fetched: AtomicU64::new(0),
+            sending: AtomicU64::new(0),
+            fetching: AtomicU64::new(0),
+        })
+    }
+
+    /// The card's name, as its driver gives it.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The card's compute capability: 86 for 8.6.
+    pub(super) const fn capability(&self) -> u32 {
+        self.capability
+    }
+
+    /// How many kernels have been launched on the card by this process, and
+    /// how many bytes it has sent to the card and fetched from it.
+    pub(super) fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.launches.load(Ordering::Relaxed),
+            self.sent.load(Ordering::Relaxed),
+            self.fetched.load(Ordering::Relaxed),
+        )
+    }
+
+    /// How long this process has spent in copies to the card, and in copies
+    /// from it, in seconds. A copy from the card waits for the kernels
+    /// launched before it: their running is in the second.
+    pub(super) fn seconds(&self) -> (f64, f64) {
+        let of = |nanoseconds: &AtomicU64| nanoseconds.load(Ordering::Relaxed) as f64 * 1e-9;
+        (of(&self.sending), of(&self.fetching))
+    }
+
+    /// The card to this thread alone, until what is returned is dropped.
+    pub(super) fn session(&self) -> Result<Session<'_>, String> {
+        let state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+        // SAFETY: the context is this device's, which lives as long as the
+        // process.
+        let status = unsafe { (self.driver.ctx_set_current)(self.context.get()) };
+        self.driver
+            .check(status, "making the context this thread's")?;
+        Ok(Session {
+            device: self,
+            state,
+        })
+    }
+
+    /// Keeps `why` for [`Device::failure`], unless something is kept.
+    pub(super) fn failed(&self, why: String) {
+        self.failure
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .get_or_insert(why);
+    }
+
+    /// What went wrong in a launch since this was last asked, if anything
+    /// did: a driver whose kernels are launched by threads asks when they
+    /// are done, and what was written by then is not to be used.
+    pub(super) fn failure(&self) -> Result<(), String> {
+        match self
+            .failure
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .take()
+        {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
+    }
+
+    /// Launches `kernel` on buffers in the prover's memory: sends each of
+    /// `inputs`, in the order the kernel's function takes them, launches,
+    /// and fetches what it wrote into `output`.
+    ///
+    /// A run of launches that each read what the one before wrote keeps
+    /// that on the card, through `chain`: with `last` false what is written
+    /// is not fetched, and the next launch that is given `output` to read
+    /// reads it where it is. The last of the run fetches.
+    ///
+    /// # Safety
+    ///
+    /// `output` is good for writing as many words as the kernel's manifest
+    /// said it writes, and each of `inputs` for reading as many as it said
+    /// the kernel reads of it, but for one that `chain` holds, which is not
+    /// read.
+    pub(super) unsafe fn call(
+        &self,
+        kernel: &Kernel,
+        chain: &mut Chain,
+        output: *mut u32,
+        inputs: &[*const u32],
+        last: bool,
+    ) -> Result<(), String> {
+        assert_eq!(inputs.len() + 1, kernel.sizes.len());
+        let mut session = self.session()?;
+        let kept = chain.kept.take();
+        let mut taken: Vec<Buffer> = Vec::with_capacity(kernel.sizes.len());
+        let done = (|| {
+            let wrote = session.buffer(kernel.sizes[0])?;
+            let mut addresses = vec![wrote.address];
+            taken.push(wrote);
+            for (&input, &words) in inputs.iter().zip(&kernel.sizes[1..]) {
+                match &kept {
+                    Some((buffer, stands_for))
+                        if std::ptr::eq(*stands_for, input) && buffer.words == words =>
+                    {
+                        addresses.push(buffer.address);
+                    }
+                    _ => {
+                        let buffer = session.buffer(words)?;
+                        addresses.push(buffer.address);
+                        taken.push(buffer);
+                        let buffer = &taken[taken.len() - 1];
+                        // SAFETY: the caller's: the input is good for the
+                        // kernel's words of it, which are the buffer's.
+                        unsafe { session.send_from(buffer, 0, input, words)? };
+                    }
+                }
+            }
+            session.launch(kernel, &addresses)?;
+            if last {
+                // SAFETY: the caller's: the output is good for the kernel's
+                // words of it, which are the buffer's.
+                unsafe { session.fetch_into(&taken[0], 0, output, taken[0].words)? };
+            }
+            Ok(())
+        })();
+        // What is given back here may be handed to a later launch before
+        // this one has run: the card does what it is asked in the order it
+        // was asked, a copy after the launches before it.
+        if let Some((buffer, _)) = kept {
+            session.release(buffer);
+        }
+        let mut taken = taken.into_iter();
+        match taken.next() {
+            Some(wrote) if done.is_ok() && !last => {
+                chain.kept = Some((wrote, output.cast_const()));
+            }
+            Some(wrote) => session.release(wrote),
+            None => {}
+        }
+        for buffer in taken {
+            session.release(buffer);
+        }
+        done
+    }
+}
+
+/// What a run of launches keeps on the card between them: see
+/// [`Device::call`].
+#[derive(Default)]
+pub(super) struct Chain {
+    /// What the launch before wrote, and the place in the prover's memory
+    /// that it stands for.
+    kept: Option<(Buffer, *const u32)>,
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        // A run that ended without its last launch: an error's.
+        if let Some((buffer, _)) = self.kept.take() {
+            if let Ok(mut session) = device().and_then(Device::session) {
+                session.release(buffer);
+            }
+        }
+    }
+}
+
+/// Some of the card's memory: `words` values of 32 bits.
+pub(super) struct Buffer {
+    address: Address,
+    words: usize,
+}
+
+impl Buffer {
+    /// The address of the buffer's word `at`.
+    pub(super) fn at(&self, at: usize) -> Address {
+        assert!(at <= self.words);
+        self.address + 4 * at as u64
+    }
+}
+
+/// The card, held by one thread.
+pub(super) struct Session<'a> {
+    device: &'a Device,
+    state: MutexGuard<'a, State>,
+}
+
+impl Session<'_> {
+    fn check(&self, status: Status, doing: &str) -> Result<(), String> {
+        self.device.driver.check(status, doing)
+    }
+
+    /// `words` values of the card's memory, with whatever a launch before
+    /// left in them.
+    pub(super) fn buffer(&mut self, words: usize) -> Result<Buffer, String> {
+        // The driver gives no memory of no size, and a kernel may read none
+        // of a buffer.
+        let bytes = 4 * words.max(1);
+        if let Some(address) = self
+            .state
+            .spare
+            .get_mut(&bytes)
+            .and_then(|spare| spare.pop())
+        {
+            self.state.spare_bytes -= bytes;
+            return Ok(Buffer { address, words });
+        }
+        let mut address: Address = 0;
+        // SAFETY: the driver writes an address to the place it is given.
+        let mut status = unsafe { (self.device.driver.mem_alloc)(&mut address, bytes) };
+        if status != 0 && self.state.spare_bytes > 0 {
+            // The card may be full of what no launch is using.
+            self.free_spare();
+            // SAFETY: as above.
+            status = unsafe { (self.device.driver.mem_alloc)(&mut address, bytes) };
+        }
+        if status != 0 {
+            let (mut free, mut total) = (0usize, 0usize);
+            // SAFETY: the driver writes two sizes to the places it is given.
+            unsafe { (self.device.driver.mem_get_info)(&mut free, &mut total) };
+            return Err(self.check(status, "taking memory of the card").unwrap_err()
+                + &format!(": {bytes} bytes asked for, {free} free of {total}"));
+        }
+        Ok(Buffer { address, words })
+    }
+
+    /// Where the card keeps the `words` values that `make` gives, which are
+    /// the same whenever they are asked for by this name: sent the first
+    /// time, and kept until the process ends.
+    pub(super) fn constant(
+        &mut self,
+        what: &'static str,
+        words: usize,
+        make: impl FnOnce() -> Vec<u32>,
+    ) -> Result<Address, String> {
+        if let Some(&address) = self.state.constants.get(&(what, words)) {
+            return Ok(address);
+        }
+        let values = make();
+        assert_eq!(values.len(), words);
+        let buffer = self.buffer(words)?;
+        self.send(&buffer, 0, &values)?;
+        self.state.constants.insert((what, words), buffer.address);
+        Ok(buffer.address)
+    }
+
+    /// Gives a buffer back, to be kept for a launch of the same size.
+    pub(super) fn release(&mut self, buffer: Buffer) {
+        let bytes = 4 * buffer.words.max(1);
+        if self.state.spare_bytes + bytes > SPARE_BYTES {
+            self.free_spare();
+        }
+        self.state
+            .spare
+            .entry(bytes)
+            .or_default()
+            .push(buffer.address);
+        self.state.spare_bytes += bytes;
+    }
+
+    fn free_spare(&mut self) {
+        for (_, spare) in std::mem::take(&mut self.state.spare) {
+            for address in spare {
+                // SAFETY: the address is of memory this device took and
+                // nothing holds.
+                unsafe { (self.device.driver.mem_free)(address) };
+            }
+        }
+        self.state.spare_bytes = 0;
+    }
+
+    /// `values` to the buffer, from its word `at` on.
+    pub(super) fn send(&self, buffer: &Buffer, at: usize, values: &[u32]) -> Result<(), String> {
+        // SAFETY: a slice is good for reading all of itself.
+        unsafe { self.send_from(buffer, at, values.as_ptr(), values.len()) }
+    }
+
+    /// `words` values at `from` to the buffer, from its word `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `from` is good for reading `words` words.
+    pub(super) unsafe fn send_from(
+        &self,
+        buffer: &Buffer,
+        at: usize,
+        from: *const u32,
+        words: usize,
+    ) -> Result<(), String> {
+        assert!(at + words <= buffer.words);
+        if words == 0 {
+            return Ok(());
+        }
+        let start = std::time::Instant::now();
+        // SAFETY: the caller's, and the buffer has room from `at` on.
+        let status =
+            unsafe { (self.device.driver.memcpy_to)(buffer.at(at), from.cast(), 4 * words) };
+        self.device
+            .sending
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.device
+            .sent
+            .fetch_add(4 * words as u64, Ordering::Relaxed);
+        self.check(status, "sending values to the card")
+    }
+
+    /// The buffer's values from its word `at` on, into `values`, once every
+    /// kernel launched has run.
+    pub(super) fn fetch(
+        &self,
+        buffer: &Buffer,
+        at: usize,
+        values: &mut [u32],
+    ) -> Result<(), String> {
+        // SAFETY: a slice borrowed uniquely is good for writing all of
+        // itself.
+        unsafe { self.fetch_into(buffer, at, values.as_mut_ptr(), values.len()) }
+    }
+
+    /// `words` of the buffer's values from its word `at` on, to `into`.
+    ///
+    /// # Safety
+    ///
+    /// `into` is good for writing `words` words.
+    pub(super) unsafe fn fetch_into(
+        &self,
+        buffer: &Buffer,
+        at: usize,
+        into: *mut u32,
+        words: usize,
+    ) -> Result<(), String> {
+        assert!(at + words <= buffer.words);
+        if words == 0 {
+            return Ok(());
+        }
+        let start = std::time::Instant::now();
+        // SAFETY: the caller's, and the buffer has `words` words from `at`.
+        let status =
+            unsafe { (self.device.driver.memcpy_from)(into.cast(), buffer.at(at), 4 * words) };
+        self.device
+            .fetching
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.device
+            .fetched
+            .fetch_add(4 * words as u64, Ordering::Relaxed);
+        self.check(status, "fetching values from the card")
+    }
+
+    /// Launches `kernel` on the card's memory at `addresses`: where it
+    /// writes, and then what it reads, in the order its function takes
+    /// them. It does not wait for the kernel: a fetch does.
+    ///
+    /// Each address must be of memory of this device's that has the words
+    /// the kernel's manifest gives for it, and the first must overlap none
+    /// of the others.
+    pub(super) fn launch(&mut self, kernel: &Kernel, addresses: &[Address]) -> Result<(), String> {
+        assert_eq!(addresses.len(), kernel.sizes.len());
+        assert!(addresses[1..].iter().all(|&read| read != addresses[0]));
+        let function = self.loaded(kernel)?;
+        let mut arguments: Vec<Address> = addresses.to_vec();
+        let mut places: Vec<*mut c_void> = arguments
+            .iter_mut()
+            .map(|argument| std::ptr::from_mut(argument).cast())
+            .collect();
+        let [gx, gy, gz] = kernel.global;
+        let [lx, ly, lz] = kernel.local;
+        // SAFETY: the function is of a module loaded on this device and
+        // takes as many addresses as the manifest gave it buffers, which
+        // `places` points at one by one, for the length of the call: the
+        // driver copies them before it returns.
+        let status = unsafe {
+            (self.device.driver.launch_kernel)(
+                function,
+                gx,
+                gy,
+                gz,
+                lx,
+                ly,
+                lz,
+                0,
+                std::ptr::null_mut(),
+                places.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        self.device.launches.fetch_add(1, Ordering::Relaxed);
+        self.check(status, &format!("launching {}", kernel.name()))
+    }
+
+    /// Waits until every kernel launched has run.
+    pub(super) fn wait(&self) -> Result<(), String> {
+        // SAFETY: the context is this thread's.
+        let status = unsafe { (self.device.driver.ctx_synchronize)() };
+        self.check(status, "waiting for the card")
+    }
+
+    /// The kernel's function on the card, its image loaded the first time.
+    fn loaded(&self, kernel: &Kernel) -> Result<Function, String> {
+        let loaded = kernel.loaded.get_or_init(|| {
+            let image = &kernel.images[kernel.image.0..kernel.image.0 + kernel.image.1];
+            let (mut module, mut function): (Module, Function) =
+                (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: the image ends with a zero byte, which `Kernel::new`
+            // saw to, and the name is a C string; both outlive the calls.
+            // Loading an image compiles it for the card and runs nothing.
+            unsafe {
+                self.check(
+                    (self.device.driver.module_load_data)(&mut module, image.as_ptr().cast()),
+                    &format!("loading {}", kernel.name()),
+                )?;
+                self.check(
+                    (self.device.driver.module_get_function)(
+                        &mut function,
+                        module,
+                        kernel.function.as_ptr(),
+                    ),
+                    &format!("finding {} in its image", kernel.name()),
+                )?;
+            }
+            Ok(Loaded { module, function })
+        });
+        match loaded {
+            Ok(loaded) => Ok(loaded.function),
+            Err(why) => Err(why.clone()),
+        }
+    }
+}
+
+struct Loaded {
+    module: Module,
+    function: Function,
+}
+
+/// One kernel of a pack for a card.
+pub(super) struct Kernel {
+    function: CString,
+    /// The pack's file of images, and where this kernel's is in it.
+    images: Arc<Vec<u8>>,
+    image: (usize, usize),
+    global: [c_uint; 3],
+    local: [c_uint; 3],
+    /// The words of each buffer the function takes, in its own order: what
+    /// it writes, and then what it reads.
+    sizes: Vec<usize>,
+    loaded: OnceLock<Result<Loaded, String>>,
+}
+
+// SAFETY: a module and its function are the context's, and are used only by
+// a thread that holds the device's session.
+unsafe impl Send for Kernel {}
+// SAFETY: as above.
+unsafe impl Sync for Kernel {}
+
+impl Kernel {
+    /// A kernel as its manifest's record gives it, checked: `image` is where
+    /// its image is in `images`, the first byte and how many, and `sizes`
+    /// the words of each buffer its function takes.
+    pub(super) fn new(
+        function: &str,
+        images: &Arc<Vec<u8>>,
+        image: (usize, usize),
+        global: [u32; 3],
+        local: [u32; 3],
+        sizes: Vec<usize>,
+    ) -> Result<Self, String> {
+        let end = image.0.checked_add(image.1);
+        if image.1 < 2 || end.is_none_or(|end| end > images.len()) {
+            return Err(format!(
+                "{function}: its image is not inside the pack's file"
+            ));
+        }
+        let bytes = &images[image.0..image.0 + image.1];
+        // The driver reads an image up to its first zero byte.
+        if bytes[image.1 - 1] != 0 || bytes[..image.1 - 1].contains(&0) {
+            return Err(format!(
+                "{function}: its image is not text that ends with a zero byte"
+            ));
+        }
+        // What a card can be asked to start: the driver refuses more, and
+        // these say so before a proof has begun.
+        let threads: u64 = local.iter().map(|&size| u64::from(size)).product();
+        let right = global.iter().chain(&local).all(|&size| size >= 1)
+            && threads <= 1024
+            && global[1] <= 65535
+            && global[2] <= 65535;
+        if !right {
+            return Err(format!(
+                "{function}: a card does not launch {global:?} groups of {local:?} threads"
+            ));
+        }
+        Ok(Self {
+            function: CString::new(function)
+                .map_err(|_| format!("{function:?} has a zero byte in it"))?,
+            images: Arc::clone(images),
+            image,
+            global,
+            local,
+            sizes,
+            loaded: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn name(&self) -> &str {
+        self.function.to_str().unwrap_or("a kernel")
+    }
+
+    /// The words of each buffer the function takes, in its own order.
+    pub(super) fn sizes(&self) -> &[usize] {
+        &self.sizes
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        let Some(Ok(loaded)) = self.loaded.take() else {
+            return;
+        };
+        if let Ok(session) = device().and_then(Device::session) {
+            // SAFETY: the module was loaded on this device once and is
+            // unloaded once; nothing launched is still running after the
+            // wait, and nothing holds the function past the kernel.
+            unsafe {
+                let _ = session.wait();
+                (session.device.driver.module_unload)(loaded.module);
+            }
+        }
+    }
+}

@@ -18342,6 +18342,45 @@ mod tests {
         }
 
         #[test]
+        fn on_a_device_the_tinygrad_backend_computes_with_the_devices_kernels() {
+            // These tests are the CPU's unless the environment names a
+            // device, and then they are that device's: the pack says which,
+            // and counts what the device was sent and what it did. With no
+            // device named, nothing is counted.
+            use crate::kernels::{CPU, DEVICE_VARIABLE};
+            let named = std::env::var(DEVICE_VARIABLE)
+                .ok()
+                .filter(|device| !device.trim().is_empty() && device != CPU);
+            let f = argmax::fixture(1, 9, [1, 5], 12);
+            TinygradBackend::use_test_kernels();
+            let pack = TinygradBackend::kernels().unwrap();
+            assert_eq!(pack.device(), named.as_deref());
+            let (work, (launches, sent, fetched)) = (pack.device_work(), pack.device_traffic());
+            let prover = prepared(&f, BackendChoice::Tinygrad);
+            let ours = prover.prove(&f.io, &f.traces).unwrap().to_bytes();
+            if named.is_none() {
+                assert_eq!(pack.device_work(), 0);
+                assert_eq!(pack.device_traffic(), (0, 0, 0));
+                return;
+            }
+            // What it made is the SIMD backend's proof, byte for byte.
+            let simd = prepared(&f, BackendChoice::Simd);
+            assert!(ours == simd.prove(&f.io, &f.traces).unwrap().to_bytes());
+            // A device's pack has kernels from some size up. This model's
+            // trees are of 32 leaves and more: a pack that hashes that few
+            // on the device has had the device hash them.
+            let hashes = pack.device_blake2s_log_rows();
+            if hashes.first().is_none_or(|&fewest| fewest > 5) {
+                return;
+            }
+            assert!(pack.device_work() > work, "rows done by the device");
+            let after = pack.device_traffic();
+            assert!(after.0 > launches, "kernels launched on the device");
+            assert!(after.1 > sent, "bytes sent to the device");
+            assert!(after.2 > fetched, "bytes fetched from the device");
+        }
+
+        #[test]
         fn the_tinygrad_backend_transforms_and_sums_with_its_kernels() {
             // As for the hashing: the pack counts the values its kernels
             // take through the FFT in each direction, and the rows they

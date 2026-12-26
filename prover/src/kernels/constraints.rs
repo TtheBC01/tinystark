@@ -17,11 +17,13 @@ use std::sync::atomic::Ordering;
 
 use stwo::core::utils::offset_bit_reversed_circle_domain_index;
 
-use super::secure::{copy_out, in_runs_of, order_of, Ordered};
+use super::cuda;
+use super::secure::{copy_out, in_runs_of, order_of, Chain, Ordered, MAX_DEVICE_LOG_ROWS};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
-/// The rows a constraint kernel does in a call, as a power of two: what the
-/// proof library's SIMD backend evaluates constraints on at a time.
+/// The rows a constraint kernel for the CPU does in a call, as a power of
+/// two: what the proof library's SIMD backend evaluates constraints on at a
+/// time. A kernel for a device does these or more in a launch.
 pub const CONSTRAINT_LOG_ROWS: u32 = 5;
 const ROWS: usize = 1 << CONSTRAINT_LOG_ROWS;
 
@@ -39,6 +41,8 @@ const NAME_LENGTH: usize = 64;
 #[derive(Debug)]
 pub(super) struct ConstraintKernel {
     kernel: Ordered,
+    /// The rows it does in a call, as a power of two.
+    log_rows: u32,
     /// How many values of the table it reads at a row.
     values: usize,
     /// How many constants of the base field it has.
@@ -51,11 +55,18 @@ pub(super) struct ConstraintKernel {
 /// can launch: its structure's name, and what it reads.
 pub(super) fn constraint_of(kernel: &KernelJson) -> Result<(Wanted, String), String> {
     let name = &kernel.function;
-    if kernel.log_size != CONSTRAINT_LOG_ROWS || kernel.layer.is_some() {
+    let most = if kernel.on_device {
+        MAX_DEVICE_LOG_ROWS
+    } else {
+        CONSTRAINT_LOG_ROWS
+    };
+    if !(CONSTRAINT_LOG_ROWS..=most).contains(&kernel.log_size) || kernel.layer.is_some() {
         return Err(format!(
-            "{name}: a constraint's kernel is of 2^{CONSTRAINT_LOG_ROWS} rows, and has no layer"
+            "{name}: a constraint's kernel is of 2^{CONSTRAINT_LOG_ROWS} rows for the CPU, of \
+             that to 2^{MAX_DEVICE_LOG_ROWS} for a device, and has no layer"
         ));
     }
+    let block = 1usize << kernel.log_size;
     let structure = match &kernel.structure {
         Some(structure)
             if structure.len() == NAME_LENGTH
@@ -80,11 +91,11 @@ pub(super) fn constraint_of(kernel: &KernelJson) -> Result<(Wanted, String), Str
         }
     };
     let values = size_of("values")?.ok_or_else(refused)?;
-    if values % ROWS != 0 || values / ROWS <= COORDINATES {
+    if values % block != 0 || values / block <= COORDINATES {
         return Err(refused());
     }
     let mut takes = vec![
-        ArgumentJson::uint32("carry", COORDINATES * ROWS),
+        ArgumentJson::uint32("carry", COORDINATES * block),
         ArgumentJson::uint32("values", values),
     ];
     let secure = size_of("secure")?;
@@ -101,12 +112,13 @@ pub(super) fn constraint_of(kernel: &KernelJson) -> Result<(Wanted, String), Str
         }
         takes.push(ArgumentJson::uint32("base", size));
     }
-    let order = order_of(kernel, COORDINATES * ROWS, &takes).ok_or_else(refused)?;
+    let order = order_of(kernel, COORDINATES * block, &takes).ok_or_else(refused)?;
     let described = format!("the constraint {structure}");
     Ok((
         Wanted::Constraint {
             structure,
-            values: values / ROWS - COORDINATES,
+            log_rows: kernel.log_size,
+            values: values / block - COORDINATES,
             base: base.unwrap_or(0),
             secure: secure.unwrap_or(0) / COORDINATES,
             order,
@@ -125,6 +137,25 @@ impl ConstraintKernel {
     ) -> Self {
         Self {
             kernel: Ordered::new(address, order),
+            log_rows: CONSTRAINT_LOG_ROWS,
+            values,
+            base,
+            secure,
+        }
+    }
+
+    /// A constraint's kernel of a pack for a card.
+    pub(super) fn on_card(
+        kernel: cuda::Kernel,
+        log_rows: u32,
+        values: usize,
+        base: usize,
+        secure: usize,
+        order: Vec<u8>,
+    ) -> Self {
+        Self {
+            kernel: Ordered::on_card(kernel, order),
+            log_rows,
             values,
             base,
             secure,
@@ -179,6 +210,14 @@ impl KernelPack {
         self.constraints.len()
     }
 
+    /// How many constraints' kernels the pack has for a device, and the rows
+    /// each does in a launch, as a power of two: nothing, for a pack with
+    /// no device or with a device that is sent no constraints.
+    pub fn device_constraint_kernels(&self) -> Option<(usize, u32)> {
+        let log_rows = self.device_constraints.values().next()?.log_rows;
+        Some((self.device_constraints.len(), log_rows))
+    }
+
     /// How many rows of constraints this pack's kernels have evaluated: a
     /// row of a table, once for each of its constraints.
     pub fn constraint_rows(&self) -> u64 {
@@ -216,10 +255,24 @@ impl KernelPack {
             ));
         }
         let cosets = rows >> table_log_size;
+        // A device's kernels, where it has one for every constraint of the
+        // table and their launch is of no more rows than these.
+        let of_device = |constraint: &Constraint<'_>| {
+            self.device_constraints
+                .get(constraint.structure)
+                .filter(|kernel| kernel.log_rows <= log_rows)
+        };
+        let on_device =
+            !constraints.is_empty() && constraints.iter().all(|c| of_device(c).is_some());
         let mut kernels = Vec::with_capacity(constraints.len());
         for constraint in constraints {
             let name = constraint.structure;
-            let Some(kernel) = self.constraints.get(name) else {
+            let found = if on_device {
+                of_device(constraint)
+            } else {
+                self.constraints.get(name)
+            };
+            let Some(kernel) = found else {
                 return Err(format!(
                     "the kernel pack has no kernel for the constraint {name}: write the kernels \
                      again, for this model"
@@ -246,35 +299,42 @@ impl KernelPack {
             }
             kernels.push(kernel);
         }
+        // A pack's kernels for a device are all of one size.
+        let log_block = kernels.first().map_or(CONSTRAINT_LOG_ROWS, |k| k.log_rows);
+        if kernels.iter().any(|kernel| kernel.log_rows != log_block) {
+            return Err("the kernel pack's constraints are of blocks of two sizes".into());
+        }
+        let block_rows = 1usize << log_block;
         let most = kernels
             .iter()
             .map(|kernel| kernel.values)
             .max()
             .unwrap_or(0);
         let out = Shared(accumulator.map(|column| column.as_mut_ptr()));
-        in_runs_of(rows / ROWS, rows >> THREAD_LOG_ROWS, threads, |run| {
+        in_runs_of(rows / block_rows, rows >> THREAD_LOG_ROWS, threads, |run| {
             // Two places for the block of the accumulator, written in turn:
             // what a kernel writes is never what it reads.
             let mut sums = [
-                vec![0u32; COORDINATES * ROWS],
-                vec![0u32; COORDINATES * ROWS],
+                vec![0u32; COORDINATES * block_rows],
+                vec![0u32; COORDINATES * block_rows],
             ];
-            let mut gathered = vec![0u32; (most + COORDINATES) * ROWS];
+            let mut gathered = vec![0u32; (most + COORDINATES) * block_rows];
             for block in run {
-                let first = block * ROWS;
+                let first = block * block_rows;
                 for (c, column) in out.get().into_iter().enumerate() {
                     // SAFETY: the block's place in each coordinate is this
                     // thread's alone, and the columns are borrowed uniquely
                     // for the whole of this call.
-                    let held = unsafe { std::slice::from_raw_parts(column.add(first), ROWS) };
-                    sums[0][c * ROWS..(c + 1) * ROWS].copy_from_slice(held);
+                    let held = unsafe { std::slice::from_raw_parts(column.add(first), block_rows) };
+                    sums[0][c * block_rows..(c + 1) * block_rows].copy_from_slice(held);
                 }
                 let mut held = 0;
-                for (constraint, kernel) in constraints.iter().zip(&kernels) {
-                    let mut places = gathered.chunks_exact_mut(ROWS);
+                let mut chain = Chain::default();
+                for (index, (constraint, kernel)) in constraints.iter().zip(&kernels).enumerate() {
+                    let mut places = gathered.chunks_exact_mut(block_rows);
                     for (value, into) in constraint.values.iter().zip(&mut places) {
                         if value.offset == 0 {
-                            into.copy_from_slice(&value.column[first..first + ROWS]);
+                            into.copy_from_slice(&value.column[first..first + block_rows]);
                         } else {
                             for (place, row) in into.iter_mut().zip(first..) {
                                 *place = value.column[offset_bit_reversed_circle_domain_index(
@@ -320,15 +380,22 @@ impl KernelPack {
                     // blocks, which is what its manifest said and `open`
                     // checked: the buffers were held to those lengths
                     // above, and the two sums are two buffers.
-                    unsafe { kernel.kernel.call(into.as_mut_ptr(), &inputs[..reads]) };
+                    unsafe {
+                        kernel.kernel.call_in(
+                            &mut chain,
+                            into.as_mut_ptr(),
+                            &inputs[..reads],
+                            index + 1 == constraints.len(),
+                        );
+                    }
                     held = 1 - held;
                 }
                 // SAFETY: as for the read of the block above.
-                unsafe { copy_out(&sums[held], out.get(), first, ROWS) };
+                unsafe { copy_out(&sums[held], out.get(), first, block_rows) };
             }
         });
         self.constraint_rows
             .fetch_add((rows * constraints.len()) as u64, Ordering::Relaxed);
-        Ok(())
+        self.device_done(on_device, rows * constraints.len())
     }
 }

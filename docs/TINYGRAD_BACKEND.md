@@ -227,7 +227,7 @@ two seconds each, and then the compiler: a minute or two is a guess, once for a 
 | Device | Kernel | Loaded by | When |
 | --- | --- | --- | --- |
 | The CPU | C | compiled once at setup, opened as a library | Now. It needs no accelerator, so every kernel is tested here and in continuous integration, on standard runners |
-| CUDA | PTX | the NVIDIA driver, three calls | With a larger card. A loader and the same tests |
+| CUDA | PTX | the NVIDIA driver, three calls | [Built at step 8](#step-8-built-a-loader-for-a-cuda-card), on this machine's card |
 | Metal, WebGPU, OpenCL, AMD | each its own | each its own | After, one at a time |
 
 "Any accelerator tinygrad supports" is the direction; each one is work and is claimed when it
@@ -290,11 +290,12 @@ Each ends with its tests passing and a report, and none starts without the owner
 | 6 | **The constraints**, generated from each table's symbols. **[Built](#step-6-built-the-constraints)** | Whole proofs identical for every table kind. Timed |
 | 7 | **The lookup columns**. **[Built](#step-7-built-the-lookup-columns)** | Whole proofs identical. Timed |
 
-Waiting for a machine with a larger accelerator, and not part of what is approved now:
+Left for a machine with a larger accelerator when the plan was approved. Step 8 was built on
+the owner's word on 2026-12-25, on this machine's card; step 9 waits:
 
 | # | Step | Done when |
 | --- | --- | --- |
-| 8 | **A CUDA loader**, then other devices one at a time | The same tests on each, and the timings |
+| 8 | **A CUDA loader**, then other devices one at a time. **[Built for CUDA](#step-8-built-a-loader-for-a-cuda-card)** | The same tests on each, and the timings |
 | 9 | **Columns that live on the device**, if the timings say transfers are what is left | Its own plan |
 
 *From [the reading on this machine's card](#a-reading-on-this-machines-card), 2026-12-25:*
@@ -1360,9 +1361,10 @@ done by kernels that tinygrad writes, and every proof is byte for byte the SIMD 
 | Adding columns, powers of a challenge, lifting a column into a sum | The SIMD backend's: named by no step |
 | Bit reversal, twiddles, splitting and extending a polynomial | The SIMD backend's: moving values, and tables made once |
 
-**What is left for a machine with a card** is the plan's steps 8 and 9, as
+**What was left for a machine with a card** was the plan's steps 8 and 9, as
 [the reading](#a-reading-on-this-machines-card) left them: a loader for the device's kernels,
-and columns that live on the device. The reading's finding stands: with columns in host memory
+and columns that live on the device. [Step 8 has since been built](#step-8-built-a-loader-for-a-cuda-card),
+on this machine's card. The reading's finding stands: with columns in host memory
 a device gains little, so step 9 is where the gain is. Three things this stage found that a
 device's kernels will need:
 
@@ -1371,6 +1373,192 @@ device's kernels will need:
 - **Gathers as kernels.** The drivers move values on the CPU: a neighbouring row for a
   constraint, a short column lifted to a longer one, a row's place in bit-reversed order.
 - **The sums written in two stages**, as the reading found for the inner product.
+
+## Step 8, built: a loader for a CUDA card
+
+On 2026-12-25, on the owner's word, on this machine's RTX 3080. The prover can launch the
+kernels tinygrad writes on a CUDA card, and a proof made through the card is the SIMD
+backend's, byte for byte. No change to what is proved, to a file a proof or a commitment is made
+of, or to the verifier.
+
+**In one line.** The loader works and every kernel is right on the card. With columns in the
+prover's own memory, which is where this step leaves them, the card is no faster: a proof
+through it takes what a proof on the CPU's kernels takes, or twice that if the card is sent
+everything. That is what [the reading](#a-reading-on-this-machines-card) said it would be.
+Step 9, columns that live on the card, is where a card's gain is.
+
+**How it is asked for.**
+
+```python
+st.setup(model, model_dir, parameters=..., backend="tinygrad", device="CUDA")
+st.prove(model, witness, model_dir, run_dir, backend="tinygrad", device="CUDA")
+```
+
+- **`device`** is tinygrad's name for a device: `"CPU"`, which is what it is when left out, or
+  `"CUDA"`. A prover run by hand takes it from `TINYSTARK_DEVICE`.
+- **Setup writes the card's kernels** beside the CPU's, into `model_dir/kernels/cuda`. That
+  needs NVRTC, the CUDA toolkit's compiler, which tinygrad's own CUDA device needs too. Where
+  it is missing, setup says so and writes nothing.
+- **Proving needs the card's driver and nothing else**: no toolkit, no compiler, no Python.
+- **`python -m tinystark kernels <dir> --device CUDA`** writes a pack ahead of time.
+
+**Whole proofs.** SmolLM2's three segments under the draft parameters, 16 threads, seconds, two
+runs of each in turn:
+
+| | The embedding and four blocks | A middle segment | The argmax |
+| --- | ---: | ---: | ---: |
+| The SIMD backend | 18.1, 18.3 | 9.2, 9.1 | 20.7, 20.9 |
+| The tinygrad backend, the CPU's kernels | 17.2, 17.3 | 9.5, 9.6 | 19.0, 19.2 |
+| **The tinygrad backend, the card sent what it is quicker at** | **16.7, 16.7** | **9.6, 9.2** | **18.6, 18.1** |
+| The tinygrad backend, the card sent everything it has kernels for | 31.7, 31.7 | 14.5, 14.7 | 36.1, 36.3 |
+| Sent to the card and fetched, in the third row | 1.9 and 4.4 GB | 0.03 and 0.02 GB | 1.9 and 3.2 GB |
+| Sent and fetched, in the fourth | 69 and 19 GB | 39 and 8 GB | 44 and 18 GB |
+
+- **Sent what it is quicker at**, which is what a pack has unless it is asked for more, the
+  card leaves a proof where the CPU's kernels have it: the same for the middle segment, which
+  has few large columns, and three or four hundredths quicker for the other two.
+- **Sent everything it has kernels for**, a proof takes one and a half times to twice as long.
+  Tens of gigabytes are copied, at 8 to 9 GB a second, which is the rate at which the CPU's
+  kernels do the work.
+- **Every one of these proofs is the SIMD backend's**, and the proof on disk from before the
+  tinygrad backend was begun.
+
+**Each operation, on the card and on the CPU's kernels.** Milliseconds, the least of three,
+for columns of 2^20 rows; "sending" and "fetching" are the time inside the driver's copies, and
+a copy from the card waits for the kernels before it.
+
+| | The CPU's kernels | Through the card | Of that, sending | Fetching | Sent, MB | Fetched, MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fold a line | 3.1 | 8.9 | 4.4 | 2.0 | 38 | 17 |
+| The numerators of 64 columns | 12.7 | 48.0 | 32.6 | 2.0 | 285 | 17 |
+| The quotients of 3 points | 12.1 | 20.0 | 11.1 | 1.9 | 92 | 17 |
+| The fractions of 2 entries | 8.2 | 45.3 | 8.2 | 1.9 | 76 | 17 |
+| The leaves of 64 columns | 20.0 | 55.4 | 31.2 | 18.3 | 268 | 34 |
+| A layer of a tree, 2^19 hashes | 4.1 | 16.3 | 8.1 | 3.1 | 34 | 17 |
+| Interpolate 16 columns, the card alone | 52.5 | 64.9 | 15.2 | 11.7 | 101 | 67 |
+| Interpolate 16 columns, the card and the CPU | 52.3 | 50.8 | 4.1 | 4.3 | 16 | 14 |
+| Evaluate 16 on four times the domain, the card alone | 85.2 | 89.2 | 24.6 | 47.3 | 201 | 268 |
+| Evaluate 16 on four times the domain, the card and the CPU | 82.7 | 66.9 | 7.2 | 25.4 | 29 | 84 |
+
+One run. A second differs by a tenth or two, and by more in the rows whose result is first
+written to memory the process was only then given: the leaves' fetching was 4 ms in another.
+
+- **For everything but the FFT, sending alone takes as long as the CPU takes to do the
+  work**, or longer. No driver can mend that: it is the reading's finding, measured again from
+  Rust.
+- **The FFT of a large column is where the card is level with sixteen threads**: a column is
+  sent once and twenty layers are done there. Alone it is a little behind at 2^20 values.
+  Taking the largest columns of a call while the CPU's threads take the others, it is a tenth
+  to a fifth ahead. Below 2^20, twenty launches for a column cost more than the CPU's kernels.
+- **So a card's pack has by default the FFT's layers for columns of 2^20 to 2^24 values**, 225
+  kernels, and nothing else. The prover does the rest with the CPU's kernels.
+- **The rows above the FFT's are slower than they need be.** What is left after the copies
+  is the prover's own side: a launch of 2^20 rows is gathered by one thread. It was not worked
+  on, because the copies alone settle the comparison.
+
+**What was built.**
+
+- **The card**, `prover/src/kernels/cuda.rs`: NVIDIA's driver, `libcuda.so.1`, opened through
+  the system's loader, with the seventeen of its functions the prover calls declared by hand.
+  No new crate. A context, memory, copies both ways, a kernel's image loaded the first time it
+  is launched, and the launch.
+- **A pack for a card**: `cuda/kernels.ptx`, each kernel as the PTX that NVRTC makes of what
+  tinygrad writes, and `cuda/kernels.json`, which says for each how many threads it is launched
+  as and where its image is. It is beside the CPU's pack, which every prover still opens.
+- **The same programs.** Nothing of the arithmetic was written again. tinygrad writes each
+  program for CUDA in place of C, at the sizes a card wants: a launch for a whole column of the
+  FFT, and for 2^16 or 2^20 rows of the others.
+- **The same drivers**, for FRI, the lookup fractions and the constraints. A kernel is a
+  function of the CPU's library or a launch on the card, and a driver does not know which: it
+  takes the largest block the pack has a kernel for. A run of launches that each add to the one
+  before keeps its sum on the card and fetches it once.
+- **Hashing** keeps a block's states on the card from the first compression to the last.
+- **The FFT** sends a column once, launches every layer over all of it, and fetches it. The
+  card takes the largest columns of a call and the CPU's threads the smallest, until they meet:
+  the card is one more worker.
+
+**The proofs are the SIMD backend's, byte for byte.**
+
+| What was compared | Result |
+| --- | --- |
+| Every Rust test of the prover, with every proof made through the card and every operation the card has kernels for sent to it, at every size from 16 rows, optimized and with debug checks | 554 pass |
+| The same with a pack of one size alone, 2^12 rows, so that a table or a column is the card's or the CPU's by its size | 538 pass |
+| The card's kernels against the CPU's, at 2^12 to 2^21 rows: the folds, the numerators, the quotients, the fractions, the leaves and layers of trees of mixed sizes, both transforms | The same |
+| SmolLM2's three segments, with the default pack and with everything sent to the card | The same as the SIMD backend's, and as the proofs on disk |
+| A model set up and proved from Python with `device="CUDA"` | The same commitment and proof |
+
+**What was found.**
+
+- **tinygrad writes for CUDA with no card opened.** Its renderer takes a compute capability
+  by name. NVRTC then compiles a kernel in 0.02 to 0.2 seconds.
+- **A kernel of rows wants its threads asked for.** Left to itself tinygrad makes a thread of
+  each coordinate of each row, and each works out the whole row. The pack asks for a thread to
+  a row with the coordinates written out, 32 threads started together.
+- **A fetch into memory that was only asked for is slow.** The first write to a page is what
+  gives the process the page. A copy from the card then does that a page at a time inside the
+  driver, and for a large column it took longer than the copy: a proof was 1.3 seconds slower
+  for it. The driver now writes to each page first, on many threads.
+- **A block larger than a core's cache costs the CPU's side.** What a driver gathers for a
+  launch of 2^20 rows is gathered by one thread into memory it has just been given.
+- **A kernel reads values two and four at a time** from places it takes to be multiples of
+  that. Twiddles are sent as one buffer, each layer's at a multiple of its own length.
+- **The driver compiles an image the first time it is launched**, and keeps what it made
+  between runs. With that turned off, a middle segment with everything sent to the card took
+  18.0 seconds in place of 14.5: three and a half seconds for the two hundred kernels it
+  launches, once for a machine.
+
+**Seventy-three things made wrong, one at a time, in copies.** Nine in the exporter's writing
+of a card's pack, with the pack written again by the altered exporter; seventeen in the
+card's runtime; ten in the loading of a card's pack; and thirty-seven in the drivers, the
+hashing and the FFT on a card. Seventy were caught at once: 58 by the tests that hold the
+card's kernels to the CPU's, 11 by the prover's other tests run through the card, and one wrote
+no pack. Of the other three:
+
+- **One ended the tests' process** in place of failing a test: a kernel handed its buffers in
+  the wrong order writes outside one of them.
+- **Two were caught by no test, and each led to one.** A table with a constraint the card's
+  pack lacks was never tried, and neither was a pack whose constraints' kernels were dropped as
+  it was opened, after which the CPU's kernels gave the right answer unnoticed. A table is now
+  held to be the card's or the CPU's as a whole, and the card's to have done it.
+
+Two more alterations changed nothing a test could see and are not counted: an argument that
+was the same address either way, and a buffer given back a moment later. A test of two domains
+in one call caught its alteration by a race; it is now a test inside the crate that hands a
+card both.
+
+**The tests.** None runs in continuous integration, which has no card: each says so and passes
+where no device is named. They are run with `TINYSTARK_DEVICE=CUDA` and a pack for the card.
+
+- **Rust, the existing tests**: the tests that hold the kernels and the backend to the proof
+  library open the pack the environment names, so with a card named they hold the card's.
+- **Rust, new** (`tests/kernels_cuda.rs`): the card's kernels against the CPU's at large sizes;
+  a table's constraints, on the card or on the CPU as a whole; what is counted; and 25 packs for
+  a card that are refused, for the card they were compiled for, the tinygrad that wrote them,
+  an image that is not where the manifest says, a launch no card does, and a sum. Nine more
+  refusals need no card: a device of another name, and a CPU's record that says it is launched.
+- **Python** (`tests/test_devices.py`): the choice of a device and what is refused; a machine
+  without the toolkit; a card's pack, its manifest and its images; and, marked slow, a model
+  set up and proved on the card, with one operation's images made wrong in turn, after which no
+  proof is accepted. A sample of the package's proving tests was run through the card as well:
+  843 pass. All of them would take four times what they take on the CPU's kernels.
+
+**Not done, and where it goes.**
+
+- **Columns that live on the card**: step 9, and its own plan. Everything here sends and
+  fetches.
+- **The sums**, of a column at a point and of the lookup argument, are the CPU's kernels'. On a
+  card a sum is two kernels, as the reading found.
+- **One launch for many small columns**, and two layers in a launch, which the reading named.
+- **Pinned memory.** The reading measured copies a third faster from it.
+- **Any other device.** Metal, WebGPU, OpenCL and AMD are each their own loader.
+- **A card's failure in the middle of a proof** is reported and stops the proof. Nothing here
+  made a card fail to see it.
+- **One card was run**: an RTX 3080, driver 580.196.07, NVRTC 12.4. A pack is compiled for the
+  card of the machine that writes it, and is refused on an older one.
+
+**On a rented machine.** Set the model up there with `device="CUDA"`, so that the pack is
+compiled for its card. `cargo test --release --features tinygrad-backend --test kernels_cuda --
+--ignored --nocapture`, with a card named, prints the table above for that machine.
 
 ## A reading on this machine's card
 

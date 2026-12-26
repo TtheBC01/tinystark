@@ -30,6 +30,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::cuda;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// The smallest column the kernels are for: 2^5 values, which is the
@@ -41,6 +42,9 @@ pub const MIN_FFT_LOG_SIZE: u32 = 5;
 /// was tried on.
 pub const BLOCK_LOG_SIZE: u32 = 14;
 const MAX_LOG_SIZE: u32 = 30;
+/// The largest column a device's kernel is for: on a device a layer is one
+/// launch over a whole column, so a column has kernels of its own size.
+const MAX_DEVICE_LOG_SIZE: u32 = 26;
 
 /// The proof library's SIMD backend holds a column in vectors of 2^4.
 const VECTOR_LOG: u32 = 4;
@@ -51,6 +55,9 @@ const NATURAL_LOG_SIZE: u32 = 16;
 /// The most layers a pass above the lowest takes. With ten, the rows it
 /// gathers are runs of at least 16 values, a whole vector.
 const MAX_UPPER_LAYERS: u32 = BLOCK_LOG_SIZE - VECTOR_LOG;
+/// Of the columns a device could take, the CPU's kernels take a few at a
+/// time: one for this many of the threads, each on that many threads.
+const CARD_SHARE: usize = 4;
 /// A column is handed to more than one thread only if each gets at least
 /// this many values: starting a thread costs more than a small transform.
 const THREAD_LOG_VALUES: u32 = 16;
@@ -77,6 +84,16 @@ impl Direction {
 /// layer's twiddles or the one factor.
 pub(super) type Layer = unsafe extern "C" fn(*mut u32, *const u32, *const u32);
 
+/// The largest size a kernel of the manifest that `kernel` is of may be
+/// for, as a power of two.
+const fn largest(kernel: &KernelJson) -> u32 {
+    if kernel.on_device {
+        MAX_DEVICE_LOG_SIZE
+    } else {
+        BLOCK_LOG_SIZE
+    }
+}
+
 /// What a layer's manifest entry is, if it is one this prover can launch.
 pub(super) fn layer_of(
     kernel: &KernelJson,
@@ -87,7 +104,7 @@ pub(super) fn layer_of(
         return Err(format!("{name}: a layer of the FFT, of no layer"));
     };
     let log_size = kernel.log_size;
-    if !(MIN_FFT_LOG_SIZE..=BLOCK_LOG_SIZE).contains(&log_size) || layer >= log_size {
+    if !(MIN_FFT_LOG_SIZE..=largest(kernel)).contains(&log_size) || layer >= log_size {
         return Err(format!("{name}: no layer {layer} of size 2^{log_size}"));
     }
     let n = 1usize << log_size;
@@ -112,10 +129,11 @@ pub(super) fn layer_of(
 pub(super) fn scale_of(kernel: &KernelJson) -> Result<(Wanted, String), String> {
     let name = &kernel.function;
     let log_size = kernel.log_size;
-    if !(MIN_FFT_LOG_SIZE..=BLOCK_LOG_SIZE).contains(&log_size) || kernel.layer.is_some() {
+    let most = largest(kernel);
+    if !(MIN_FFT_LOG_SIZE..=most).contains(&log_size) || kernel.layer.is_some() {
         return Err(format!(
             "{name}: no scale of size 2^{log_size}; they are of 2^{MIN_FFT_LOG_SIZE} to \
-             2^{BLOCK_LOG_SIZE}, and have no layer"
+             2^{most}, and have no layer"
         ));
     }
     let n = 1usize << log_size;
@@ -656,6 +674,258 @@ impl KernelPack {
         Ok(())
     }
 
+    /// Whether a device has every kernel that a transform of `2^log_size`
+    /// values takes: its layers, and `scale` for an interpolation.
+    fn card_transforms(&self, direction: Direction, log_size: u32) -> bool {
+        (0..log_size).all(|layer| {
+            self.device_layers
+                .contains_key(&(direction, log_size, layer))
+        }) && (direction == Direction::Evaluate || self.device_scales.contains_key(&log_size))
+            && !self.device_layers.is_empty()
+    }
+
+    /// The proof library's `interpolate` for one column, on a card: the
+    /// values are sent, every layer is a launch over all of them, and the
+    /// coefficients are fetched.
+    fn card_interpolate(
+        &self,
+        column: &mut Interpolation<'_>,
+        card: &mut Card,
+        threads: usize,
+    ) -> Result<(), String> {
+        let log_size = log_size_of(column.values.len(), "values to interpolate")?;
+        if column.coefficients.len() != column.values.len() {
+            return Err(format!(
+                "{} places for the coefficients of {} values",
+                column.coefficients.len(),
+                column.values.len()
+            ));
+        }
+        check_line(&column.line, log_size)?;
+        let n = 1usize << log_size;
+        if log_size <= NATURAL_LOG_SIZE {
+            touch(column.coefficients, threads);
+        }
+        let session = &mut cuda::device()?.session()?;
+        let twiddles = twiddles_on(&mut card.sent, session, &column.line)?;
+        let turn = [session.buffer(n)?, session.buffer(n)?];
+        let factor = session.buffer(1)?;
+        let done = (|| -> Result<(), String> {
+            session.send(&turn[0], 0, column.values)?;
+            session.send(&factor, 0, &[column.inverse_size])?;
+            let mut from = 0;
+            for layer in 0..log_size {
+                let kernel = &self.device_layers[&(Direction::Interpolate, log_size, layer)];
+                // Layer 0's kernel takes layer 1's twiddles.
+                let read = twiddles[layer.max(1) as usize - 1];
+                session.launch(kernel, &[turn[1 - from].at(0), turn[from].at(0), read])?;
+                from = 1 - from;
+            }
+            let kernel = &self.device_scales[&log_size];
+            session.launch(
+                kernel,
+                &[turn[1 - from].at(0), turn[from].at(0), factor.at(0)],
+            )?;
+            from = 1 - from;
+            if log_size > NATURAL_LOG_SIZE {
+                // The coefficients are kept with their vectors transposed:
+                // fetched where the values were, which are working space,
+                // and moved from there.
+                session.fetch(&turn[from], 0, column.values)?;
+            } else {
+                session.fetch(&turn[from], 0, column.coefficients)?;
+            }
+            Ok(())
+        })();
+        let [one, other] = turn;
+        for buffer in [one, other, factor] {
+            session.release(buffer);
+        }
+        done?;
+        if log_size > NATURAL_LOG_SIZE {
+            transpose(column.values, column.coefficients, log_size, threads);
+        }
+        self.transformed[1].fetch_add(1 << log_size, Ordering::Relaxed);
+        self.device_work.fetch_add(1 << log_size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The proof library's `evaluate_into` for one polynomial, on a card:
+    /// the coefficients are sent once, and each of the smaller domains that
+    /// the domain is made of is every layer launched, and fetched.
+    fn card_evaluate(
+        &self,
+        column: &mut Evaluation<'_>,
+        card: &mut Card,
+        threads: usize,
+    ) -> Result<(), String> {
+        let log_size = log_size_of(column.coefficients.len(), "coefficients to evaluate")?;
+        let domain_log_size = log_size_of(column.evaluations.len(), "evaluations")?;
+        if domain_log_size < log_size {
+            return Err(format!(
+                "2^{log_size} coefficients for a domain of 2^{domain_log_size} points"
+            ));
+        }
+        check_line(&column.line, domain_log_size)?;
+        let n = 1usize << log_size;
+        touch(column.evaluations, threads);
+        // The coefficients in their natural order, which is how a kernel
+        // reads them.
+        let Card { sent, natural } = card;
+        let natural: &[u32] = if log_size > NATURAL_LOG_SIZE {
+            natural.resize(n, 0);
+            transpose(column.coefficients, natural, log_size, threads);
+            natural
+        } else {
+            column.coefficients
+        };
+        let card = Sent(sent);
+        let session = &mut cuda::device()?.session()?;
+        let twiddles = twiddles_on(card.0, session, &column.line)?;
+        let coefficients = session.buffer(n)?;
+        let turn = [session.buffer(n)?, session.buffer(n)?];
+        let done = (|| -> Result<(), String> {
+            session.send(&coefficients, 0, natural)?;
+            for subdomain in 0..1usize << (domain_log_size - log_size) {
+                let mut from = coefficients.at(0);
+                let mut to = 0;
+                for layer in (0..log_size).rev() {
+                    let kernel = &self.device_layers[&(Direction::Evaluate, log_size, layer)];
+                    // The subdomain's share of the layer's twiddles: layer
+                    // 0's kernel takes layer 1's.
+                    let of = layer.max(1);
+                    let share = 1u64 << (log_size - 1 - of);
+                    let read = twiddles[of as usize - 1] + 4 * share * subdomain as u64;
+                    session.launch(kernel, &[turn[to].at(0), from, read])?;
+                    from = turn[to].at(0);
+                    to = 1 - to;
+                }
+                let into = &mut column.evaluations[subdomain << log_size..][..n];
+                session.fetch(&turn[1 - to], 0, into)?;
+            }
+            Ok(())
+        })();
+        let [one, other] = turn;
+        for buffer in [coefficients, one, other] {
+            session.release(buffer);
+        }
+        done?;
+        self.transformed[0].fetch_add(1 << domain_log_size, Ordering::Relaxed);
+        self.device_work
+            .fetch_add(1 << domain_log_size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Each column through a transform, by the device and the CPU's kernels
+    /// at once.
+    ///
+    /// The columns a device has the kernels for are taken by the device one
+    /// after another, the largest first, through `on_card`. The CPU's
+    /// threads take columns from the other end, the smallest first, through
+    /// `one`, and go on into the device's until the two meet, a few of
+    /// those at a time: a device is one more worker, and a column waits for
+    /// neither. `sizes` gives the
+    /// size of a column's transform, and how many values the column is
+    /// worth when threads are handed out.
+    fn both<Column: Send>(
+        &self,
+        columns: &mut [Column],
+        direction: Direction,
+        sizes: impl Fn(&Column) -> (usize, usize) + Sync,
+        threads: usize,
+        on_card: impl Fn(&mut Column, &mut Card) -> Result<(), String> + Sync,
+        one: impl Fn(&mut Column, usize, &mut Scratch) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
+        let fits = |column: &Column| {
+            let size = sizes(column).0;
+            size.is_power_of_two() && self.card_transforms(direction, size.ilog2())
+        };
+        if self.device_layers.is_empty() || !columns.iter().any(&fits) {
+            return self.each(columns, |column| sizes(column).1, threads, one);
+        }
+        // The device's columns first, and of each kind the largest first.
+        let mut order: Vec<usize> = (0..columns.len()).collect();
+        order.sort_by_key(|&index| {
+            let column = &columns[index];
+            (!fits(column), std::cmp::Reverse(sizes(column).1))
+        });
+        let for_card = order.iter().filter(|&&index| fits(&columns[index])).count();
+        let total: usize = columns.iter().map(|column| sizes(column).1).sum();
+        let workers = threads
+            .clamp(1, (total >> THREAD_LOG_VALUES).max(1))
+            .min(columns.len());
+        let within = (threads / workers).max(1);
+        // Of the device's columns the CPU takes a few at a time, each on
+        // several threads: were every thread to take one at once, the
+        // device would be left the one it began with.
+        let few = (threads / CARD_SHARE).clamp(1, workers);
+        let within_the_cards = (threads / few).max(1);
+        // The columns not yet taken: `order[ends.0..ends.1]`.
+        let ends = std::sync::Mutex::new((0usize, order.len()));
+        // The next column from one end, with whether it is one of the
+        // device's. A thread of the CPU's that may not take the device's
+        // columns is done when only those are left.
+        let take = |from_the_front: bool, the_cards_too: bool| -> Option<(usize, bool)> {
+            let mut ends = ends.lock().unwrap_or_else(|held| held.into_inner());
+            if ends.0 >= ends.1 || (from_the_front && ends.0 >= for_card) {
+                return None;
+            }
+            if from_the_front {
+                ends.0 += 1;
+                return Some((order[ends.0 - 1], true));
+            }
+            let the_cards = ends.1 - 1 < for_card;
+            if the_cards && !the_cards_too {
+                return None;
+            }
+            ends.1 -= 1;
+            Some((order[ends.1], the_cards))
+        };
+        let shared = Shared(columns.as_mut_ptr());
+        // SAFETY, for both uses: an index is below the number of columns
+        // and is handed out once, from one end or the other: no two threads
+        // hold the same column.
+        let column_at = |index: usize| unsafe { &mut *shared.get().add(index) };
+        // The device has its first column before a thread of the CPU's is
+        // begun: the largest there is.
+        let mut next = take(true, true);
+        std::thread::scope(|scope| {
+            let (take, column_at, one) = (&take, &column_at, &one);
+            let cpu: Vec<_> = (0..workers)
+                .map(|worker| {
+                    scope.spawn(move || -> Result<(), String> {
+                        let mut scratch = Scratch::new();
+                        while let Some((index, the_cards)) = take(false, worker < few) {
+                            let threads = if the_cards { within_the_cards } else { within };
+                            one(column_at(index), threads, &mut scratch)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            // The card's columns on the thread that was called, which is
+            // the same from one call to the next: a thread's first use of a
+            // card costs a millisecond or two.
+            let mut card = Card {
+                sent: Vec::new(),
+                natural: Vec::new(),
+            };
+            let mut done = Ok(());
+            while let Some((index, _)) = next {
+                done = on_card(column_at(index), &mut card);
+                if done.is_err() {
+                    break;
+                }
+                next = take(true, true);
+            }
+            card.release();
+            for handle in cpu {
+                done = done.and(handle.join().expect("a kernel's thread panicked"));
+            }
+            done
+        })
+    }
+
     /// Each column through `one`, as many at once as there are threads. With
     /// fewer columns than threads, each column's passes are shared between
     /// the threads that are left over.
@@ -717,10 +987,12 @@ impl KernelPack {
         columns: &mut [Interpolation<'_>],
         threads: usize,
     ) -> Result<(), String> {
-        self.each(
+        self.both(
             columns,
-            |column| column.values.len(),
+            Direction::Interpolate,
+            |column| (column.values.len(), column.values.len()),
             threads,
+            |column, card| self.card_interpolate(column, card, threads),
             |column, threads, scratch| self.interpolate_one(column, threads, scratch),
         )
     }
@@ -732,18 +1004,225 @@ impl KernelPack {
         columns: &mut [Evaluation<'_>],
         threads: usize,
     ) -> Result<(), String> {
-        self.each(
+        self.both(
             columns,
-            |column| column.evaluations.len(),
+            Direction::Evaluate,
+            |column| (column.coefficients.len(), column.evaluations.len()),
             threads,
+            |column, card| self.card_evaluate(column, card, threads),
             |column, threads, scratch| self.evaluate_one(column, threads, scratch),
         )
     }
 }
 
+/// What the columns of one call share on a card. The card itself is this
+/// thread's while a column is on it, and any thread's between two.
+struct Card {
+    /// The twiddles sent so far, by where the first of their slices is in
+    /// the prover's memory and how many slices there are: columns of one
+    /// domain are given the same slices, which are borrowed for the whole
+    /// call. With each, where each layer's are on the card.
+    sent: Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
+    /// A polynomial's coefficients in their natural order.
+    natural: Vec<u32>,
+}
+
+/// The twiddles a call has sent to a card, to be added to.
+struct Sent<'a>(&'a mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>);
+
+/// Where a line's first slice is in the prover's memory, and how many
+/// slices it has.
+type Key = (*const u32, usize);
+
+/// Where each layer's twiddles of `line` are on the card, from layer 1 up:
+/// sent now, one slice after another, unless they were.
+///
+/// A kernel reads a layer's twiddles a few at a time, from places that are
+/// whole numbers of them apart. Each slice begins at a multiple of its own
+/// length, and so does a smaller domain's share of it: what is read
+/// together lies together.
+fn twiddles_on(
+    sent: &mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
+    session: &mut cuda::Session<'_>,
+    line: &[&[u32]],
+) -> Result<Vec<cuda::Address>, String> {
+    let key = (line[0].as_ptr(), line.len());
+    if let Some((_, _, places)) = sent.iter().find(|(was, ..)| *was == key) {
+        return Ok(places.clone());
+    }
+    let total: usize = line.iter().map(|slice| slice.len()).sum();
+    let buffer = session.buffer(total)?;
+    let mut places = Vec::with_capacity(line.len());
+    let mut at = 0;
+    for slice in line {
+        assert_eq!(at % slice.len(), 0);
+        session.send(&buffer, at, slice)?;
+        places.push(buffer.at(at));
+        at += slice.len();
+    }
+    sent.push((key, buffer, places.clone()));
+    Ok(places)
+}
+
+impl Card {
+    fn release(self) {
+        if self.sent.is_empty() {
+            return;
+        }
+        if let Ok(mut session) = cuda::device().and_then(cuda::Device::session) {
+            for (_, buffer, _) in self.sent {
+                session.release(buffer);
+            }
+        }
+    }
+}
+
+/// Writes to every page of `values`, which are about to be fetched from a
+/// card, on up to `threads` threads.
+///
+/// Memory that has only been asked for is given a page at a time as it is
+/// first written. A copy from a card would be those first writes, one page
+/// after another inside the driver, and for a large column that took longer
+/// than the copy. Here they are many threads' at once.
+fn touch(values: &mut [u32], threads: usize) {
+    const PAGE: usize = 1 << 10;
+    if values.len() < PAGE << 6 {
+        return;
+    }
+    let each = values
+        .len()
+        .div_ceil(threads.clamp(1, 16))
+        .next_multiple_of(PAGE);
+    std::thread::scope(|scope| {
+        for run in values.chunks_mut(each) {
+            scope.spawn(move || {
+                for page in run.chunks_mut(PAGE) {
+                    page[0] = 0;
+                }
+            });
+        }
+    });
+}
+
+/// `from`'s vectors of 16 in `to`, each where the proof library's
+/// `transpose_vecs` puts it: the same move takes coefficients from the order
+/// they are kept in to their natural order, and back.
+fn transpose(from: &[u32], to: &mut [u32], log_size: u32, threads: usize) {
+    let bits = log_size - VECTOR_LOG;
+    let each = (to.len() / threads.clamp(1, 16)).next_multiple_of(1 << 12);
+    std::thread::scope(|scope| {
+        for (group, into) in to.chunks_mut(each).enumerate() {
+            scope.spawn(move || {
+                let first = group * each / VECTOR;
+                for (index, vector) in into.chunks_exact_mut(VECTOR).enumerate() {
+                    let at = transposed(first + index, bits) << VECTOR_LOG;
+                    vector.copy_from_slice(&from[at..at + VECTOR]);
+                }
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Twiddles are sent to a card once for the columns that share them,
+    /// by where they are in the prover's memory. Two domains of one size
+    /// share none: each column has its own domain's.
+    ///
+    /// Run with a device named, as `tests/kernels_cuda.rs` says. Without
+    /// one there is no card to send them to.
+    #[test]
+    fn a_cards_twiddles_are_those_of_a_columns_own_domain() {
+        crate::backend::TinygradBackend::use_test_kernels();
+        let pack = crate::backend::TinygradBackend::kernels().unwrap();
+        let mut seed = 77u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as u32) % ((1 << 31) - 1)
+        };
+        // A size from each side of where coefficients are kept transposed.
+        for log_size in [9u32, 18] {
+            let both = [Direction::Interpolate, Direction::Evaluate]
+                .into_iter()
+                .all(|direction| pack.card_transforms(direction, log_size));
+            if !both {
+                eprintln!("no device has the transforms of 2^{log_size} values: not run");
+                continue;
+            }
+            let n = 1usize << log_size;
+            let mut column = |len: usize| -> Vec<u32> { (0..len).map(|_| next()).collect() };
+            let lines: Vec<Vec<Vec<u32>>> = (0..3)
+                .map(|_| {
+                    (0..log_size as usize - 1)
+                        .map(|index| {
+                            column(1 << (log_size as usize - 2 - index))
+                                .iter()
+                                .map(|t| 2 * t)
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            let values: Vec<Vec<u32>> = (0..3).map(|_| column(n)).collect();
+            fn of(line: &[Vec<u32>]) -> Vec<&[u32]> {
+                line.iter().map(Vec::as_slice).collect()
+            }
+            // Each column on the CPU's kernels, and all three on the card
+            // with what they are sent shared between them.
+            let mut card = Card {
+                sent: Vec::new(),
+                natural: Vec::new(),
+            };
+            let mut scratch = Scratch::new();
+            let mut on_card = Vec::new();
+            for (values, line) in values.iter().zip(&lines) {
+                let (mut work, mut theirs) = (values.clone(), vec![0u32; n]);
+                let mut column = Interpolation {
+                    values: &mut work,
+                    coefficients: &mut theirs,
+                    line: of(line),
+                    inverse_size: 3,
+                };
+                pack.interpolate_one(&mut column, 1, &mut scratch).unwrap();
+                let (mut work, mut ours) = (values.clone(), vec![0u32; n]);
+                let mut column = Interpolation {
+                    values: &mut work,
+                    coefficients: &mut ours,
+                    line: of(line),
+                    inverse_size: 3,
+                };
+                pack.card_interpolate(&mut column, &mut card, 1).unwrap();
+                assert!(ours == theirs, "interpolating 2^{log_size} values");
+                on_card.push(ours);
+            }
+            // One buffer of twiddles for each domain, and none sent twice.
+            assert_eq!(card.sent.len(), 3);
+            for (coefficients, line) in on_card.iter().zip(&lines).chain(on_card.iter().zip(&lines))
+            {
+                let mut theirs = vec![0u32; n];
+                let mut column = Evaluation {
+                    coefficients,
+                    evaluations: &mut theirs,
+                    line: of(line),
+                };
+                pack.evaluate_one(&mut column, 1, &mut scratch).unwrap();
+                let mut ours = vec![0u32; n];
+                let mut column = Evaluation {
+                    coefficients,
+                    evaluations: &mut ours,
+                    line: of(line),
+                };
+                pack.card_evaluate(&mut column, &mut card, 1).unwrap();
+                assert!(ours == theirs, "evaluating 2^{log_size} coefficients");
+            }
+            assert_eq!(card.sent.len(), 3);
+            card.release();
+        }
+    }
 
     #[test]
     fn the_passes_of_a_transform_are_its_layers_once() {

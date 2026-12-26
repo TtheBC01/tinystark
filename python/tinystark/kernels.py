@@ -46,7 +46,23 @@ and folds and sums 2^12 rows at a time. So every pack has those kernels the
 same. A constraint's kernel is for the shape of a constraint, which the
 prover names: a pack has one for each shape its model's tables have.
 
+**A pack for another device** is written beside the CPU's, in a directory of
+the device's name. So far the one other device is a CUDA card:
+
+- ``cuda/kernels.ptx``: each kernel as the PTX that NVRTC, the CUDA
+  toolkit's compiler, makes of what tinygrad writes for a card;
+- ``cuda/kernels.json``: as the CPU's manifest, and for each kernel how many
+  threads it is launched as and where its image is in the other file.
+
+The programs are the same ones. A card's kernel is for many more rows than
+the CPU's: a launch and the moving of its values cost tens of microseconds
+whatever they carry. The prover keeps columns in its own memory and sends a
+card what a kernel reads, so a card's pack has by default only what is
+quicker that way, which is the FFT of large columns. Asked to, it has every
+operation but the sums, which is for tests and for measuring a card.
+
     python -m tinystark kernels <pack dir> [--constraints <file>]
+        [--device CUDA [--arch sm_86] [--min-log-rows N] [--max-log-size N]]
 """
 
 from __future__ import annotations
@@ -64,6 +80,18 @@ from tinygrad import Tensor, dtypes
 FORMAT = "tinystark-kernels/4"
 SOURCE_FILE = "kernels.c"
 MANIFEST_FILE = "kernels.json"
+
+# The devices a pack can be written for, by tinygrad's names for them. The
+# CPU's pack is the pack: every prover that computes with kernels has it. A
+# pack for another device is beside it, in a directory of the device's name,
+# and has the kernels that are worth a trip to the device.
+CPU = "CPU"
+CUDA = "CUDA"
+DEVICES = (CPU, CUDA)
+DEVICE_DIRECTORIES = {CUDA: "cuda"}
+# A CUDA pack's kernels, each as the PTX the card's driver loads, one after
+# another.
+IMAGE_FILE = "kernels.ptx"
 
 # The field: integers modulo 2^31 - 1.
 P = (1 << 31) - 1
@@ -137,6 +165,30 @@ CONSTRAINT_LOG_ROWS = 5
 # rows is 64 kB of message and as much of states, inside a core's own cache;
 # 2^3 is one step of the compiler's 8-lane loop; 2^0 is for what is left.
 BLAKE2S_LOG_ROWS = (0, 3, 10)
+
+# The rows a device's kernel does in a launch, as powers of two, for the
+# operations that are done a row at a time: the compression, FRI's quotients
+# and folds, the lookup argument's fractions and the constraints. A launch
+# and the moving of its values to the device and back cost tens of
+# microseconds whatever they carry, so a launch is for many rows.
+DEVICE_LOG_ROWS = (4, 8, 12, 16, 20)
+
+# The smallest column a pack for a device has the FFT's layers for, as a
+# power of two, unless it is asked for another. With columns in the prover's
+# own memory, which is where they are, a column of fewer values is through
+# the CPU's kernels before a device has been sent it and has sent it back:
+# measured on one machine, 16 threads against an RTX 3080.
+DEVICE_MIN_FFT_LOG_SIZE = 20
+
+# The sizes a device's pack has the FFT's layers for, as powers of two, from
+# the fewest rows up: on a device a layer is one launch over a whole column,
+# so a column has kernels of its own size. A column of more than 2^24 values
+# is left to the CPU's kernels.
+DEVICE_MAX_FFT_LOG_SIZE = 24
+
+# How many threads of a device are started together for a kernel that does a
+# row to a thread: a warp of a CUDA card.
+DEVICE_LOCAL = 32
 
 
 # ---------------------------------------------------------------------------
@@ -944,8 +996,20 @@ class Kernel:
     source: str
     # For a constraint's kernel, the name of the structure it was written from.
     structure: str | None = None
+    # For a device's kernel: how many groups of threads it is launched as and
+    # how many threads are in a group, along three axes each, as tinygrad
+    # gives them.
+    launch: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
+    # For a device's kernel: what the device's compiler made of the source.
+    image: bytes | None = None
 
-    def as_json(self) -> dict:
+    def as_json(self, image: tuple[int, int] | None = None) -> dict:
+        """The kernel's record in a manifest. ``image`` is where a device's
+        kernel is in the pack's file of them: its first byte and how many."""
+        device = {}
+        if self.launch is not None:
+            device = {"global": list(self.launch[0]), "local": list(self.launch[1])}
+            device["image"] = list(image)
         return {
             "operation": self.operation,
             "log_size": self.log_size,
@@ -953,6 +1017,7 @@ class Kernel:
             **({} if self.structure is None else {"structure": self.structure}),
             "function": self.function,
             "arguments": [argument.as_json() for argument in self.arguments],
+            **device,
         }
 
 
@@ -976,7 +1041,59 @@ def _c_renderer():
     return PlainC(Target(device="CPU", renderer="CLANG", arch=f"{arch},native"))
 
 
-def _render(output: Tensor, inputs: list[Tensor], unrolled: int | None = None):
+# The compute capability a CUDA pack is compiled for when none is named and
+# no card is here to ask: that of the cards of 2020, which every later card
+# loads.
+CUDA_DEFAULT_ARCH = "sm_80"
+
+
+def cuda_arch() -> str:
+    """The compute capability of this machine's first CUDA card, as the
+    compiler names it, or :data:`CUDA_DEFAULT_ARCH` where there is none."""
+    import ctypes
+
+    try:
+        from tinygrad.runtime.autogen import cuda
+
+        major, minor = ctypes.c_int(), ctypes.c_int()
+        if cuda.cuInit(0) != 0:
+            return CUDA_DEFAULT_ARCH
+        if cuda.cuDeviceComputeCapability(ctypes.byref(major), ctypes.byref(minor), 0) != 0:
+            return CUDA_DEFAULT_ARCH
+    except (ImportError, OSError, AttributeError):
+        return CUDA_DEFAULT_ARCH
+    return f"sm_{major.value}{minor.value}"
+
+
+class NoCompiler(RuntimeError):
+    """A device's kernels cannot be written here: its compiler is not on
+    this machine."""
+
+
+@functools.lru_cache(maxsize=None)
+def _cuda_renderer(arch: str):
+    """tinygrad's renderer for CUDA, with the compiler it hands a kernel to:
+    NVRTC, which is a library of the CUDA toolkit. No card is opened."""
+    from tinygrad.renderer import Target
+    from tinygrad.renderer.cstyle import CUDARenderer
+
+    try:
+        return CUDARenderer(Target(device="CUDA", renderer="CUDA", arch=arch))
+    except (AttributeError, OSError, ImportError) as error:
+        raise NoCompiler(
+            "the kernels for a CUDA card are compiled by NVRTC, a library of the CUDA toolkit, "
+            f"which tinygrad did not find on this machine: {error}"
+        ) from None
+
+
+def _render(
+    output: Tensor,
+    inputs: list[Tensor],
+    unrolled: int | None = None,
+    device: str = CPU,
+    arch: str | None = None,
+    rows: int = 0,
+):
     """The one kernel that computes ``output`` from ``inputs``, as source.
 
     These are the steps tinygrad takes to make a program of a kernel, without
@@ -989,18 +1106,23 @@ def _render(output: Tensor, inputs: list[Tensor], unrolled: int | None = None):
     of tinygrad's own choice of how to loop: one statement for each place
     along it, inside the loops over the others.
 
-    The kernel is one function called once: tinygrad is not let cut it into
-    parts for threads. The prover has threads of its own, and hands each a
-    piece that fits a core's cache.
+    For the CPU the kernel is one function called once: tinygrad is not let
+    cut it into parts for threads. The prover has threads of its own, and
+    hands each a piece that fits a core's cache.
+
+    For a device the kernel is launched as many threads, and how many is
+    tinygrad's to say: the description's ``global_size`` and ``local_size``.
+    Where an axis is written out, the other is the kernel's ``rows``, which
+    are done a thread each, :data:`DEVICE_LOCAL` of them started together.
     """
     import dataclasses
 
     from tinygrad.codegen import do_linearize, full_rewrite_to_sink
-    from tinygrad.codegen.opt import Opt, OptOps
+    from tinygrad.codegen.opt import KernelOptError, Opt, OptOps
     from tinygrad.helpers import Context
     from tinygrad.uop.ops import Ops, ProgramInfo, UOp
 
-    renderer = _c_renderer()
+    renderer = _c_renderer() if device == CPU else _cuda_renderer(arch or cuda_arch())
     with Context(ALLOW_DEVICE_USAGE=0, NUM_CPU_THREADS=1):
         linear, variables = output.linear_with_vars()
         if len(linear.src) != 1 or variables:
@@ -1018,27 +1140,49 @@ def _render(output: Tensor, inputs: list[Tensor], unrolled: int | None = None):
             range(len(inputs))
         ):
             raise RuntimeError("the kernel's buffers are not the output and then each input once")
-        if unrolled is not None:
-            unroll = (Opt(OptOps.UPCAST, unrolled, 0),)
-            ast = ast.replace(arg=dataclasses.replace(ast.arg, opts_to_apply=unroll))
-        sink = full_rewrite_to_sink(ast, renderer, optimize=ast.tag is None)
+        # For a device, the other axis is the rows', and is the first once
+        # this one is written out: its threads are started a warp together,
+        # or as many as divide what tinygrad made of the axis.
+        together = DEVICE_LOCAL if unrolled is not None and device != CPU else 0
+        while True:
+            applied = ast
+            if unrolled is not None:
+                unroll = (Opt(OptOps.UPCAST, unrolled, 0),)
+                if together > 1:
+                    unroll += (Opt(OptOps.LOCAL, 0, min(together, rows)),)
+                applied = ast.replace(arg=dataclasses.replace(ast.arg, opts_to_apply=unroll))
+            try:
+                sink = full_rewrite_to_sink(applied, renderer, optimize=ast.tag is None)
+            except KernelOptError:
+                if together <= 1:
+                    raise
+                together //= 2
+                continue
+            break
         info = ProgramInfo.from_sink(sink, renderer.target)
         program = do_linearize(renderer, UOp(Ops.PROGRAM, src=(sink,), arg=info), sink)
         source = renderer.render(list(program.src[1].src))
     count = len(buffers)
     if info.globals != tuple(range(count)) or info.outs != (0,) or info.ins != tuple(range(1, count)):
         raise RuntimeError(f"unexpected buffers: {info.globals}, {info.outs}, {info.ins}")
-    if info.vars or tuple(info.global_size) != (1, 1, 1):
-        raise RuntimeError(f"the kernel was cut into parts: {info.global_size}")
-    return info, order, source
+    if info.vars:
+        raise RuntimeError(f"the kernel takes more than buffers: {info.vars}")
+    if device == CPU:
+        if tuple(info.global_size) != (1, 1, 1):
+            raise RuntimeError(f"the kernel was cut into parts: {info.global_size}")
+        return info, order, source, None
+    launch = tuple(info.global_size), tuple(info.local_size or (1, 1, 1))
+    if any(len(sizes) != 3 or min(sizes) < 1 for sizes in launch):
+        raise RuntimeError(f"a launch has three axes of one or more: {launch}")
+    return info, order, source, launch
 
 
 def _renamed(info, source: str, function: str) -> str:
     """The source with its one function given the pack's name for it."""
-    opening = f"void {info.function_name}("
-    if source.count(opening) != 1:
+    opening = f" {info.function_name}("
+    if source.count(opening) != 1 or source.count(info.function_name) != 1:
         raise RuntimeError(f"{info.function_name} is not defined once in its source")
-    return source.replace(opening, f"void {function}(").strip() + "\n"
+    return source.replace(opening, f" {function}(").strip() + "\n"
 
 
 def _kernel(
@@ -1051,8 +1195,11 @@ def _kernel(
     in_order: bool,
     unrolled: int | None = None,
     suffix: str = "",
+    device: str = CPU,
+    arch: str | None = None,
 ) -> Kernel:
-    """``output`` as a kernel of the pack, as C for the CPU.
+    """``output`` as a kernel of the pack: as C for the CPU, and for CUDA as
+    the PTX that NVRTC makes of what tinygrad writes.
 
     ``takes`` are the buffers it is computed from, each with what the
     manifest says of it. The function takes them in an order tinygrad
@@ -1060,7 +1207,9 @@ def _kernel(
     prover hands them over in the order given here, and so that tinygrad
     must have kept it.
     """
-    info, order, source = _render(output, [tensor for tensor, _ in takes], unrolled)
+    info, order, source, launch = _render(
+        output, [tensor for tensor, _ in takes], unrolled, device, arch, 1 << log_size
+    )
     if in_order and order != list(range(len(takes))):
         raise RuntimeError(f"{operation}'s buffers are in the order {order}")
     function = f"tinystark_{operation}_{log_size}" + ("" if layer is None else f"_{layer}")
@@ -1068,13 +1217,21 @@ def _kernel(
     if output.dtype != dtypes.uint32:
         raise RuntimeError(f"{operation} writes {output.dtype}, and a column is uint32")
     result = Argument("output", "uint32", output.shape[0])
+    source = _renamed(info, source, function)
+    image = None
+    if device != CPU:
+        image = _cuda_renderer(arch or cuda_arch()).compiler.compile(source)
+        if function.encode() not in image:
+            raise RuntimeError(f"the compiler's output has no {function}")
     return Kernel(
         operation=operation,
         log_size=log_size,
         layer=layer,
         function=function,
         arguments=(result, *[takes[index][1] for index in order]),
-        source=_renamed(info, source, function),
+        source=source,
+        launch=launch,
+        image=image,
     )
 
 
@@ -1084,42 +1241,70 @@ def _empty(role: str, size: int) -> tuple[Tensor, Argument]:
     return Tensor.empty(size, dtype=dtypes.uint32, device="CPU"), Argument(role, "uint32", size)
 
 
-def _render_fft_layer(operation: str, program, log_size: int, layer: int) -> Kernel:
-    if log_size not in FFT_LOG_SIZES or not 0 <= layer < log_size:
+def _sizes(device: str, of_the_cpu: tuple[int, ...], of_a_device: tuple[int, ...]) -> tuple:
+    """The sizes there are kernels of, for the CPU or for another device."""
+    if device not in DEVICES:
+        raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
+    return of_the_cpu if device == CPU else of_a_device
+
+
+DEVICE_FFT_LOG_SIZES = tuple(range(5, DEVICE_MAX_FFT_LOG_SIZE + 1))
+
+
+def _render_fft_layer(
+    operation: str, program, log_size: int, layer: int, device: str, arch: str | None
+) -> Kernel:
+    sizes = _sizes(device, FFT_LOG_SIZES, DEVICE_FFT_LOG_SIZES)
+    if log_size not in sizes or not 0 <= layer < log_size:
         raise ValueError(f"no layer {layer} of size 2^{log_size}")
     n = 1 << log_size
     values = _empty("values", n)
     # Layer 0 is given layer 1's twiddles, and makes its own from them.
     twiddles = _empty("twiddles", n >> (max(layer, 1) + 1))
     output = program(values[0], twiddles[0], log_size, layer)
-    # Layer 0 is one loop over groups of eight values, with the eight
-    # written out in it.
-    unrolled = None if layer else 1
+    # For the CPU, layer 0 is one loop over groups of eight values, with the
+    # eight written out in it. For a device tinygrad's own choice is as good:
+    # two threads to a group, four values each.
+    unrolled = 1 if device == CPU and not layer else None
     return _kernel(
-        operation, log_size, layer, output, [values, twiddles], in_order=True, unrolled=unrolled
+        operation,
+        log_size,
+        layer,
+        output,
+        [values, twiddles],
+        in_order=True,
+        unrolled=unrolled,
+        device=device,
+        arch=arch,
     )
 
 
 @functools.lru_cache(maxsize=None)
-def render_evaluate_layer(log_size: int, layer: int) -> Kernel:
+def render_evaluate_layer(
+    log_size: int, layer: int, device: str = CPU, arch: str | None = None
+) -> Kernel:
     """The kernel for one layer of ``evaluate`` at one size."""
-    return _render_fft_layer(EVALUATE_LAYER, evaluate_layer, log_size, layer)
+    return _render_fft_layer(EVALUATE_LAYER, evaluate_layer, log_size, layer, device, arch)
 
 
 @functools.lru_cache(maxsize=None)
-def render_interpolate_layer(log_size: int, layer: int) -> Kernel:
+def render_interpolate_layer(
+    log_size: int, layer: int, device: str = CPU, arch: str | None = None
+) -> Kernel:
     """The kernel for one layer of ``interpolate`` at one size."""
-    return _render_fft_layer(INTERPOLATE_LAYER, interpolate_layer, log_size, layer)
+    return _render_fft_layer(INTERPOLATE_LAYER, interpolate_layer, log_size, layer, device, arch)
 
 
 @functools.lru_cache(maxsize=None)
-def render_scale(log_size: int) -> Kernel:
+def render_scale(log_size: int, device: str = CPU, arch: str | None = None) -> Kernel:
     """The kernel that multiplies ``2^log_size`` values by one."""
-    if log_size not in FFT_LOG_SIZES:
+    if log_size not in _sizes(device, FFT_LOG_SIZES, DEVICE_FFT_LOG_SIZES):
         raise ValueError(f"no scale of size 2^{log_size}")
     values, factor = _empty("values", 1 << log_size), _empty("factor", 1)
     output = scale(values[0], factor[0])
-    return _kernel(SCALE, log_size, None, output, [values, factor], in_order=True)
+    return _kernel(
+        SCALE, log_size, None, output, [values, factor], in_order=True, device=device, arch=arch
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -1134,7 +1319,7 @@ def render_inner_product(log_rows: int) -> Kernel:
 
 
 @functools.lru_cache(maxsize=None)
-def render_blake2s_compress(log_rows: int) -> Kernel:
+def render_blake2s_compress(log_rows: int, device: str = CPU, arch: str | None = None) -> Kernel:
     """The kernel that compresses ``2^log_rows`` rows.
 
     One loop over the rows, with a row's eight words written out in it. The
@@ -1144,7 +1329,7 @@ def render_blake2s_compress(log_rows: int) -> Kernel:
     Writing one takes about a second, and every pack has the same ones: what
     was written is kept for the rest of the process.
     """
-    if not 0 <= log_rows <= 27:
+    if log_rows not in _sizes(device, tuple(range(28)), DEVICE_LOG_ROWS):
         raise ValueError(f"no compression of 2^{log_rows} rows")
     rows = 1 << log_rows
     state = _empty("state", 8 * rows)
@@ -1161,47 +1346,65 @@ def render_blake2s_compress(log_rows: int) -> Kernel:
         [state, *message, parameters],
         in_order=False,
         unrolled=1 if log_rows else 0,
+        device=device,
+        arch=arch,
     )
 
 
-def _secure_rows(log_rows: int, what: str) -> int:
-    if log_rows not in SECURE_LOG_ROWS:
+def _secure_rows(log_rows: int, what: str, device: str = CPU) -> int:
+    if log_rows not in _sizes(device, SECURE_LOG_ROWS, DEVICE_LOG_ROWS):
         raise ValueError(f"no {what} of 2^{log_rows} rows")
     return 1 << log_rows
 
 
-def _render_fold(operation: str, program, log_rows: int, twiddles: int) -> Kernel:
-    rows = _secure_rows(log_rows, "fold")
+def _render_fold(
+    operation: str, program, log_rows: int, twiddles: int, device: str, arch: str | None
+) -> Kernel:
+    rows = _secure_rows(log_rows, "fold", device)
     values = [_empty(f"values_{c}", 2 * rows) for c in range(4)]
     line, alpha = _empty("twiddles", twiddles), _empty("alpha", 4)
     output = program([value for value, _ in values], line[0], alpha[0])
     # The output is coordinates by rows: one loop over the rows, with a
     # row's four coordinates written out in it.
     return _kernel(
-        operation, log_rows, None, output, [*values, line, alpha], in_order=False, unrolled=0
+        operation,
+        log_rows,
+        None,
+        output,
+        [*values, line, alpha],
+        in_order=False,
+        unrolled=0,
+        device=device,
+        arch=arch,
     )
 
 
 @functools.lru_cache(maxsize=None)
-def render_fold_line(log_rows: int) -> Kernel:
+def render_fold_line(log_rows: int, device: str = CPU, arch: str | None = None) -> Kernel:
     """The kernel that folds ``2 * 2^log_rows`` values of a line into
     ``2^log_rows``. It takes its buffers in an order tinygrad chooses, as
     the kernels below do: the prover hands them over by role."""
-    return _render_fold(FOLD_LINE, fold_line, log_rows, 1 << log_rows)
+    return _render_fold(FOLD_LINE, fold_line, log_rows, 1 << log_rows, device, arch)
 
 
 @functools.lru_cache(maxsize=None)
-def render_fold_circle_into_line(log_rows: int) -> Kernel:
+def render_fold_circle_into_line(
+    log_rows: int, device: str = CPU, arch: str | None = None
+) -> Kernel:
     """The kernel that folds ``2 * 2^log_rows`` values of a circle domain
     into ``2^log_rows`` of a line."""
-    return _render_fold(FOLD_CIRCLE_INTO_LINE, fold_circle_into_line, log_rows, 1 << log_rows >> 1)
+    return _render_fold(
+        FOLD_CIRCLE_INTO_LINE, fold_circle_into_line, log_rows, 1 << log_rows >> 1, device, arch
+    )
 
 
 @functools.lru_cache(maxsize=None)
-def render_accumulate_numerators(log_rows: int, columns: int) -> Kernel:
+def render_accumulate_numerators(
+    log_rows: int, columns: int, device: str = CPU, arch: str | None = None
+) -> Kernel:
     """The kernel that adds ``columns`` columns of ``2^log_rows`` rows,
     each times its coefficient, to a sum."""
-    rows = _secure_rows(log_rows, "sum of numerators")
+    rows = _secure_rows(log_rows, "sum of numerators", device)
     if columns not in NUMERATOR_COLUMNS:
         raise ValueError(f"no sum of {columns} columns' numerators")
     carry, coefficients = _empty("carry", 4 * rows), _empty("coefficients", 4 * columns)
@@ -1216,14 +1419,16 @@ def render_accumulate_numerators(log_rows: int, columns: int) -> Kernel:
         in_order=False,
         unrolled=0,
         suffix=f"_{columns}",
+        device=device,
+        arch=arch,
     )
 
 
 @functools.lru_cache(maxsize=None)
-def render_combine_quotients(log_rows: int) -> Kernel:
+def render_combine_quotients(log_rows: int, device: str = CPU, arch: str | None = None) -> Kernel:
     """The kernel that adds one sample point's term of the quotient at
     ``2^log_rows`` rows."""
-    rows = _secure_rows(log_rows, "quotient")
+    rows = _secure_rows(log_rows, "quotient", device)
     carry = _empty("carry", 4 * rows)
     numerators = [_empty(f"numerator_{c}", rows) for c in range(4)]
     x, y, constants = _empty("x", rows), _empty("y", rows), _empty("constants", 10)
@@ -1238,14 +1443,18 @@ def render_combine_quotients(log_rows: int) -> Kernel:
         [carry, *numerators, x, y, constants],
         in_order=False,
         unrolled=0,
+        device=device,
+        arch=arch,
     )
 
 
 @functools.lru_cache(maxsize=None)
-def render_lookup_fractions(log_rows: int, entries: int) -> Kernel:
+def render_lookup_fractions(
+    log_rows: int, entries: int, device: str = CPU, arch: str | None = None
+) -> Kernel:
     """The kernel for a column of the lookup argument's fractions over
     ``2^log_rows`` rows, of one entry or of two."""
-    rows = _secure_rows(log_rows, "column of fractions")
+    rows = _secure_rows(log_rows, "column of fractions", device)
     if entries not in LOOKUP_ENTRIES:
         raise ValueError(f"no column of {entries} entries' fractions")
     width = LOOKUP_TUPLE + 1
@@ -1262,6 +1471,8 @@ def render_lookup_fractions(log_rows: int, entries: int) -> Kernel:
         in_order=False,
         unrolled=0,
         suffix=f"_{entries}",
+        device=device,
+        arch=arch,
     )
 
 
@@ -1288,13 +1499,22 @@ def render_prefix_sum(log_rows: int) -> Kernel:
 
 
 @functools.lru_cache(maxsize=None)
-def render_constraint(text: str) -> Kernel:
+def render_constraint(
+    text: str,
+    log_rows: int = CONSTRAINT_LOG_ROWS,
+    device: str = CPU,
+    arch: str | None = None,
+) -> Kernel:
     """The kernel for the constraint whose structure has this text, as the
-    prover wrote it: 32 rows a call."""
+    prover wrote it: 32 rows a call for the CPU, and for a device as many as
+    it is asked for."""
     import dataclasses
 
     structure = json.loads(text)
-    rows, name = 1 << CONSTRAINT_LOG_ROWS, structure_name(text)
+    sizes = _sizes(device, (CONSTRAINT_LOG_ROWS,), (CONSTRAINT_LOG_ROWS, *DEVICE_LOG_ROWS))
+    if log_rows not in sizes:
+        raise ValueError(f"no constraint's kernel of 2^{log_rows} rows")
+    rows, name = 1 << log_rows, structure_name(text)
     carry = _empty("carry", 4 * rows)
     values = _empty("values", (structure["values"] + 4) * rows)
     takes = [carry, values]
@@ -1314,13 +1534,15 @@ def render_constraint(text: str) -> Kernel:
     )
     kernel = _kernel(
         CONSTRAINT,
-        CONSTRAINT_LOG_ROWS,
+        log_rows,
         None,
         output,
         takes,
         in_order=False,
         unrolled=0,
         suffix=f"_{name[:16]}",
+        device=device,
+        arch=arch,
     )
     return dataclasses.replace(kernel, structure=name)
 
@@ -1354,9 +1576,18 @@ def tinygrad_version() -> str:
     return metadata.version("tinygrad")
 
 
+def _manifest(head: dict, records: list[dict]) -> str:
+    """A manifest's text: a kernel to a line, so that a pack kept in a
+    repository reads and compares line by line."""
+    lines = ",\n".join("  " + json.dumps(record) for record in records)
+    manifest = json.dumps(head, indent=1)[:-2] + ',\n "kernels": [\n' + lines + "\n ]\n}\n"
+    json.loads(manifest)
+    return manifest
+
+
 @functools.lru_cache(maxsize=None)
 def render_pack(structures: tuple[str, ...] = ()) -> tuple[str, str]:
-    """The two files of a pack: the source and the manifest, as text.
+    """The two files of the CPU's pack: the source and the manifest, as text.
 
     Without ``structures`` every pack is the same pack: none of those
     kernels depends on a model. ``structures`` are the texts of the
@@ -1401,7 +1632,7 @@ def render_pack(structures: tuple[str, ...] = ()) -> tuple[str, str]:
     )
     head = {
         "format": FORMAT,
-        "device": "CPU",
+        "device": CPU,
         "language": "C",
         "tinygrad": tinygrad_version(),
         "source": {
@@ -1409,20 +1640,155 @@ def render_pack(structures: tuple[str, ...] = ()) -> tuple[str, str]:
             "blake2s": hashlib.blake2s(source.encode()).hexdigest(),
         },
     }
-    # A kernel to a line, so that a pack kept in a repository reads and
-    # compares line by line.
-    lines = ",\n".join("  " + json.dumps(kernel.as_json()) for kernel in kernels)
-    manifest = json.dumps(head, indent=1)[:-2] + ',\n "kernels": [\n' + lines + "\n ]\n}\n"
-    json.loads(manifest)
-    return source, manifest
+    return source, _manifest(head, [kernel.as_json() for kernel in kernels])
 
 
-def write_pack(directory: Path | str, structures: tuple[str, ...] = ()) -> Path:
-    """Writes the kernel pack for the CPU into ``directory`` and returns it,
-    with a constraint kernel for each of ``structures``."""
+def device_log_rows(min_log_rows: int) -> tuple[int, ...]:
+    """The rows a device's pack has its row-at-a-time kernels for, as powers
+    of two, when the fewest it is to have is ``2^min_log_rows``."""
+    if not DEVICE_LOG_ROWS[0] <= min_log_rows <= DEVICE_LOG_ROWS[-1]:
+        raise ValueError(
+            f"a device's kernels are for 2^{DEVICE_LOG_ROWS[0]} to 2^{DEVICE_LOG_ROWS[-1]} rows "
+            f"at the fewest, not 2^{min_log_rows}"
+        )
+    return tuple(log_rows for log_rows in DEVICE_LOG_ROWS if log_rows >= min_log_rows)
+
+
+@functools.lru_cache(maxsize=None)
+def render_device_pack(
+    structures: tuple[str, ...] = (),
+    device: str = CUDA,
+    arch: str | None = None,
+    min_log_rows: int | None = None,
+    max_log_size: int = DEVICE_MAX_FFT_LOG_SIZE,
+) -> tuple[bytes, str]:
+    """The two files of a pack for a device other than the CPU: the kernels
+    as the device loads them, one after another, and the manifest.
+
+    **Without** ``min_log_rows`` it has what is quicker on a device while
+    columns are kept in the prover's own memory: the FFT's layers for whole
+    columns of ``2^20`` values and more. Everything else is quicker on the
+    CPU's kernels than the values are to send, and the prover does it with
+    them.
+
+    **With** ``min_log_rows`` it has every operation a device has kernels
+    for, for that many rows and more, as a power of two: the compression, the
+    FFT's layers, FRI's quotients and folds, the lookup argument's fractions
+    and the constraints of ``structures``. That is for holding a device's
+    kernels to the proof library's results, and for measuring a device. The
+    sums are the CPU's kernels' either way.
+
+    ``max_log_size`` is the largest column the pack has kernels for, as a
+    power of two; a larger one is the CPU's kernels'. A pack written for
+    small columns alone is written quickly, which is what a test wants.
+
+    ``arch`` is the compute capability to compile for, which is this
+    machine's card's when it is not given. The device's compiler is needed:
+    for CUDA that is NVRTC, of the CUDA toolkit."""
+    if device not in DEVICE_DIRECTORIES:
+        raise ValueError(f"a device's pack is for one of {tuple(DEVICE_DIRECTORIES)}")
+    arch = arch or cuda_arch()
+    on = {"device": device, "arch": arch}
+    if max_log_size not in DEVICE_FFT_LOG_SIZES:
+        raise ValueError(
+            f"a device's kernels are for columns of 2^{DEVICE_FFT_LOG_SIZES[0]} to "
+            f"2^{DEVICE_FFT_LOG_SIZES[-1]} values at the most, not 2^{max_log_size}"
+        )
+    if min_log_rows is None:
+        rows, by_name, constraint_rows = (), [], 0
+        fewest = DEVICE_MIN_FFT_LOG_SIZE
+    else:
+        rows = tuple(size for size in device_log_rows(min_log_rows) if size <= max_log_size)
+        by_name = sorted(set(structures), key=structure_name)
+        fewest = min_log_rows
+    fft = [size for size in DEVICE_FFT_LOG_SIZES if fewest <= size <= max_log_size]
+    if min_log_rows is not None:
+        # A constraint's kernel is written at one size: writing one takes
+        # most of a second, and a model has a hundred.
+        constraint_rows = max(min_log_rows, CONSTRAINT_LOG_ROWS)
+    kernels = (
+        [render_blake2s_compress(log_rows, **on) for log_rows in rows]
+        + [
+            render(log_size, layer, **on)
+            for render in (render_evaluate_layer, render_interpolate_layer)
+            for log_size in fft
+            for layer in range(log_size)
+        ]
+        + [render_scale(log_size, **on) for log_size in fft]
+        + [
+            render_accumulate_numerators(log_rows, columns, **on)
+            for log_rows in rows
+            for columns in NUMERATOR_COLUMNS
+        ]
+        + [
+            render(log_rows, **on)
+            for render in (render_combine_quotients, render_fold_line, render_fold_circle_into_line)
+            for log_rows in rows
+        ]
+        + [
+            render_lookup_fractions(log_rows, entries, **on)
+            for log_rows in rows
+            for entries in LOOKUP_ENTRIES
+        ]
+        + [render_constraint(text, constraint_rows, **on) for text in by_name]
+    )
+    names = [kernel.function for kernel in kernels]
+    assert len(set(names)) == len(names), "two kernels of one name"
+    if not kernels:
+        raise ValueError(
+            f"a device's pack for columns of 2^{max_log_size} values at the most would have no "
+            f"kernel: without a fewest number of rows it begins at 2^{DEVICE_MIN_FFT_LOG_SIZE}"
+        )
+    images, records, at = [], [], 0
+    for kernel in kernels:
+        # A kernel's image ends with a zero byte, as the driver takes it.
+        image = kernel.image.rstrip(b"\0") + b"\0"
+        images.append(image)
+        records.append(kernel.as_json((at, len(image))))
+        at += len(image)
+    blob = b"".join(images)
+    head = {
+        "format": FORMAT,
+        "device": device,
+        "language": "PTX",
+        "arch": arch,
+        "tinygrad": tinygrad_version(),
+        "source": {"file": IMAGE_FILE, "blake2s": hashlib.blake2s(blob).hexdigest()},
+    }
+    return blob, _manifest(head, records)
+
+
+def write_pack(
+    directory: Path | str,
+    structures: tuple[str, ...] = (),
+    device: str = CPU,
+    arch: str | None = None,
+    min_log_rows: int | None = None,
+    max_log_size: int = DEVICE_MAX_FFT_LOG_SIZE,
+) -> Path:
+    """Writes the kernel pack into ``directory`` and returns it, with a
+    constraint kernel for each of ``structures``.
+
+    The CPU's pack is always written: a prover on any device does its small
+    columns and its sums with it. With another ``device``, that device's pack
+    is written beside it, in the directory :data:`DEVICE_DIRECTORIES` names:
+    see :func:`render_device_pack`."""
+    if device not in DEVICES:
+        raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
     directory = Path(directory)
+    # The device's first: it is the one that may be refused, for a size or
+    # for want of the device's compiler, and then nothing is written.
+    beside = None
+    if device != CPU:
+        beside = render_device_pack(tuple(structures), device, arch, min_log_rows, max_log_size)
     source, manifest = render_pack(tuple(structures))
     directory.mkdir(parents=True, exist_ok=True)
     (directory / SOURCE_FILE).write_text(source)
     (directory / MANIFEST_FILE).write_text(manifest)
+    if beside is not None:
+        blob, manifest = beside
+        into = directory / DEVICE_DIRECTORIES[device]
+        into.mkdir(exist_ok=True)
+        (into / IMAGE_FILE).write_bytes(blob)
+        (into / MANIFEST_FILE).write_text(manifest)
     return directory

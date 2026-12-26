@@ -19,7 +19,15 @@ pub fn build_dir() -> PathBuf {
     Path::new(env!("CARGO_TARGET_TMPDIR")).join("kernels-build")
 }
 
+/// The repository's pack, with the kernels of the device the environment
+/// names beside it, if it names one: the tests that hold the kernels to the
+/// proof library's results then hold that device's.
 pub fn pack() -> KernelPack {
+    KernelPack::open_for_environment(&repository_pack(), &build_dir()).unwrap()
+}
+
+/// The repository's pack for the CPU alone, whatever the environment names.
+pub fn cpu_pack() -> KernelPack {
     KernelPack::open(&repository_pack(), &build_dir()).unwrap()
 }
 

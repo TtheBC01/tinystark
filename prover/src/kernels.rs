@@ -39,9 +39,19 @@
 //! - `kernels/constraints.rs`: a table's constraints, each by the kernel of
 //!   its structure. These are a model's own: a pack has them for the model
 //!   it was written for.
+//!
+//! **A pack for a device** is beside the CPU's, in a directory of the
+//! device's name: for a CUDA card, `cuda`. It holds each of its kernels as
+//! the PTX tinygrad had the card's compiler make, and its manifest says how
+//! each is launched. `kernels/cuda.rs` is the card: memory, copies and
+//! launches. A prover with a device's pack still has the CPU's, and does
+//! with it what the device's pack has no kernel for: columns too small to be
+//! worth a trip to the device, and the sums. Columns stay in the prover's
+//! own memory either way.
 
 mod blake2s;
 mod constraints;
+mod cuda;
 mod fft;
 mod lookup;
 mod secure;
@@ -52,6 +62,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use stwo::core::vcs::blake2_hash::Blake2sHasher;
@@ -65,6 +76,17 @@ pub use sum::{MAX_INNER_PRODUCT_LOG_ROWS, MIN_INNER_PRODUCT_LOG_ROWS};
 /// The pack format this prover reads.
 pub const FORMAT: &str = "tinystark-kernels/4";
 const MANIFEST_FILE: &str = "kernels.json";
+/// The device every pack is for, and the one other there is so far.
+pub const CPU: &str = "CPU";
+pub const CUDA: &str = "CUDA";
+/// The environment variable that names the device to compute on, for a
+/// process that was not told another way: `CPU`, which is what it is when
+/// unset, or `CUDA`.
+pub const DEVICE_VARIABLE: &str = "TINYSTARK_DEVICE";
+/// The environment variable that names the directory of the device's pack,
+/// where that is not the directory of the device's name inside the CPU's
+/// pack.
+pub const DEVICE_PACK_VARIABLE: &str = "TINYSTARK_DEVICE_PACK";
 const EVALUATE_LAYER: &str = "evaluate_layer";
 const INTERPOLATE_LAYER: &str = "interpolate_layer";
 const SCALE: &str = "scale";
@@ -96,6 +118,10 @@ struct ManifestJson {
     format: String,
     device: String,
     language: String,
+    /// For a card's pack: the compute capability its kernels were compiled
+    /// for, as the compiler names it.
+    #[serde(default)]
+    arch: Option<String>,
     tinygrad: String,
     source: SourceJson,
     kernels: Vec<KernelJson>,
@@ -121,6 +147,20 @@ struct KernelJson {
     structure: Option<String>,
     function: String,
     arguments: Vec<ArgumentJson>,
+    /// For a device's kernel: how many groups of threads it is launched as,
+    /// along three axes, and how many threads a group has.
+    #[serde(default)]
+    global: Option<[u32; 3]>,
+    #[serde(default)]
+    local: Option<[u32; 3]>,
+    /// For a device's kernel: where its image is in the pack's file of
+    /// them, the first byte and how many.
+    #[serde(default)]
+    image: Option<(usize, usize)>,
+    /// Whether the manifest is of a device other than the CPU: not read
+    /// from it, and set once it has been.
+    #[serde(skip)]
+    on_device: bool,
 }
 
 #[derive(Deserialize, PartialEq, Eq, Debug)]
@@ -193,6 +233,26 @@ mod loader {
     }
 
     impl Library {
+        /// Opens a library of the system's by its name, which the loader
+        /// looks for where the system keeps its libraries: for a device's
+        /// driver, which is the machine's and not a pack's.
+        pub fn named(name: &str) -> Result<Self, String> {
+            let plain = name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+            if name.is_empty() || !plain {
+                return Err(format!("{name:?} is not a library's name"));
+            }
+            let c_name = CString::new(name).expect("no zero byte, checked above");
+            // SAFETY: `c_name` is a C string that outlives the call. Opening
+            // a library runs its initializers: this one is the system's.
+            let handle = unsafe { dlopen(c_name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if handle.is_null() {
+                return Err(format!("opening {name}: {}", last_error()));
+            }
+            Ok(Self(handle))
+        }
+
         /// Opens the library at `path`, which must be absolute: a bare name
         /// would be searched for in the system's library directories.
         pub fn open(path: &Path) -> Result<Self, String> {
@@ -246,6 +306,10 @@ mod loader {
     pub struct Library;
 
     impl Library {
+        pub fn named(_name: &str) -> Result<Self, String> {
+            Err("kernels are loaded on Linux and macOS only".into())
+        }
+
         pub fn open(_path: &Path) -> Result<Self, String> {
             Err("kernels are loaded on Linux and macOS only".into())
         }
@@ -331,6 +395,102 @@ fn library_of(
 // A pack
 // ---------------------------------------------------------------------------
 
+/// A pack's manifest and the file it names, read and held to the manifest's
+/// hash.
+struct Read {
+    manifest: ManifestJson,
+    source_path: PathBuf,
+    /// The bytes of the file the manifest names: the C source, or a
+    /// device's images.
+    source: Vec<u8>,
+    hash: String,
+}
+
+impl Read {
+    fn of(pack_dir: &Path, on_device: bool) -> Result<Self, String> {
+        let manifest_path = pack_dir.join(MANIFEST_FILE);
+        let text = std::fs::read_to_string(&manifest_path)
+            .map_err(|why| format!("reading {}: {why}", manifest_path.display()))?;
+        let mut manifest: ManifestJson = serde_json::from_str(&text)
+            .map_err(|why| format!("{}: {why}", manifest_path.display()))?;
+        if manifest.format != FORMAT {
+            return Err(format!(
+                "{} is of format {:?}; this prover reads {FORMAT:?}. Write the kernels again",
+                manifest_path.display(),
+                manifest.format
+            ));
+        }
+        for kernel in &mut manifest.kernels {
+            kernel.on_device = on_device;
+        }
+        // The source is a file of the pack's own directory, by a plain name.
+        let file = &manifest.source.file;
+        if file.is_empty() || file.contains(['/', '\\']) || file.starts_with('.') {
+            return Err(format!("{file:?} is not the name of a file in the pack"));
+        }
+        let source_path = pack_dir.join(file);
+        let source = std::fs::read(&source_path)
+            .map_err(|why| format!("reading {}: {why}", source_path.display()))?;
+        let hash = hex(&Blake2sHasher::hash(&source).0);
+        if hash != manifest.source.blake2s {
+            return Err(format!(
+                "{} is not the file its manifest was written for: write the kernels again",
+                source_path.display()
+            ));
+        }
+        Ok(Self {
+            manifest,
+            source_path,
+            source,
+            hash,
+        })
+    }
+}
+
+/// What each kernel of a manifest is, once its record has been checked
+/// against what its operation takes.
+fn wanted_of(kernels: &[KernelJson]) -> Result<Vec<(Wanted, &KernelJson)>, String> {
+    {
+        let mut wanted = Vec::new();
+        let mut seen = BTreeSet::new();
+        for kernel in kernels {
+            let name = &kernel.function;
+            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if name.is_empty() || !plain {
+                return Err(format!("{name:?} is not a function's name"));
+            }
+            let (what, described) = match kernel.operation.as_str() {
+                BLAKE2S_COMPRESS => (
+                    Wanted::Compress(kernel.log_size, blake2s::order_of(kernel)?),
+                    format!("the compression of 2^{} rows", kernel.log_size),
+                ),
+                EVALUATE_LAYER => fft::layer_of(kernel, Direction::Evaluate)?,
+                INTERPOLATE_LAYER => fft::layer_of(kernel, Direction::Interpolate)?,
+                SCALE => fft::scale_of(kernel)?,
+                INNER_PRODUCT => sum::inner_product_of(kernel)?,
+                ACCUMULATE_NUMERATORS => secure::numerators_of(kernel)?,
+                COMBINE_QUOTIENTS => secure::quotient_of(kernel)?,
+                FOLD_LINE => secure::fold_of(kernel, Fold::Line)?,
+                FOLD_CIRCLE_INTO_LINE => secure::fold_of(kernel, Fold::CircleIntoLine)?,
+                CONSTRAINT => constraints::constraint_of(kernel)?,
+                LOOKUP_FRACTIONS => lookup::fractions_of(kernel)?,
+                SUM_ROWS => lookup::sum_of(kernel)?,
+                PREFIX_SUM => lookup::prefix_of(kernel)?,
+                other => {
+                    return Err(format!(
+                        "this prover has no operation {other:?}, which {name} is for"
+                    ))
+                }
+            };
+            if !seen.insert(described.clone()) {
+                return Err(format!("two kernels for {described}"));
+            }
+            wanted.push((what, kernel));
+        }
+        Ok(wanted)
+    }
+}
+
 /// A raw pointer that may cross to another thread: the threads of a driver
 /// write to places that no other thread touches.
 #[derive(Clone, Copy)]
@@ -364,6 +524,7 @@ enum Wanted {
     PrefixSum(u32, Vec<u8>),
     Constraint {
         structure: String,
+        log_rows: u32,
         values: usize,
         base: usize,
         secure: usize,
@@ -413,6 +574,19 @@ pub struct KernelPack {
     constraints: BTreeMap<String, constraints::ConstraintKernel>,
     /// How many rows of constraints these have evaluated.
     constraint_rows: AtomicU64,
+    /// What a device's pack gave, beyond the kernels it put among those
+    /// above: the compression by a launch's rows, as a power of two; the
+    /// FFT's layers and `scale` over whole columns; and the constraints'
+    /// kernels of a launch's size.
+    device_compress: BTreeMap<u32, blake2s::CardCompress>,
+    device_layers: BTreeMap<(Direction, u32, u32), cuda::Kernel>,
+    device_scales: BTreeMap<u32, cuda::Kernel>,
+    device_constraints: BTreeMap<String, constraints::ConstraintKernel>,
+    /// The device whose pack was attached, by its name, and what it is.
+    device: Option<(String, String)>,
+    /// How much this pack's kernels for a device have done: see
+    /// [`KernelPack::device_work`].
+    device_work: AtomicU64,
     tinygrad: String,
     source_hash: String,
     // Dropped last: the functions above are the library's.
@@ -438,78 +612,25 @@ impl KernelPack {
         build_dir: &Path,
         compiler: &str,
     ) -> Result<Self, String> {
-        let manifest_path = pack_dir.join(MANIFEST_FILE);
-        let text = std::fs::read_to_string(&manifest_path)
-            .map_err(|why| format!("reading {}: {why}", manifest_path.display()))?;
-        let manifest: ManifestJson = serde_json::from_str(&text)
-            .map_err(|why| format!("{}: {why}", manifest_path.display()))?;
-        if manifest.format != FORMAT {
+        let read = Read::of(pack_dir, false)?;
+        let manifest = &read.manifest;
+        let tinygrad = manifest.tinygrad.clone();
+        if manifest.device != CPU || manifest.language != "C" || manifest.arch.is_some() {
             return Err(format!(
-                "{} is of format {:?}; this prover reads {FORMAT:?}. Write the kernels again",
-                manifest_path.display(),
-                manifest.format
-            ));
-        }
-        if manifest.device != "CPU" || manifest.language != "C" {
-            return Err(format!(
-                "the kernels in {} are {} for the device {}; this prover runs C for the CPU",
+                "the kernels in {} are {} for the device {}; the pack a prover opens first is C \
+                 for the CPU, and a device's is beside it",
                 pack_dir.display(),
                 manifest.language,
                 manifest.device
             ));
         }
-        // The source is a file of the pack's own directory, by a plain name.
-        let file = &manifest.source.file;
-        if file.is_empty() || file.contains(['/', '\\']) || file.starts_with('.') {
-            return Err(format!("{file:?} is not the name of a file in the pack"));
-        }
-        let source_path = pack_dir.join(file);
-        let source = std::fs::read(&source_path)
-            .map_err(|why| format!("reading {}: {why}", source_path.display()))?;
-        let hash = hex(&Blake2sHasher::hash(&source).0);
-        if hash != manifest.source.blake2s {
-            return Err(format!(
-                "{} is not the source its manifest was written for: write the kernels again",
-                source_path.display()
-            ));
-        }
-
-        let mut wanted = Vec::new();
-        let mut seen = BTreeSet::new();
-        for kernel in &manifest.kernels {
-            let name = &kernel.function;
-            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            if name.is_empty() || !plain {
-                return Err(format!("{name:?} is not a function's name"));
-            }
-            let (what, described) = match kernel.operation.as_str() {
-                BLAKE2S_COMPRESS => (
-                    Wanted::Compress(kernel.log_size, blake2s::order_of(kernel)?),
-                    format!("the compression of 2^{} rows", kernel.log_size),
-                ),
-                EVALUATE_LAYER => fft::layer_of(kernel, Direction::Evaluate)?,
-                INTERPOLATE_LAYER => fft::layer_of(kernel, Direction::Interpolate)?,
-                SCALE => fft::scale_of(kernel)?,
-                INNER_PRODUCT => sum::inner_product_of(kernel)?,
-                ACCUMULATE_NUMERATORS => secure::numerators_of(kernel)?,
-                COMBINE_QUOTIENTS => secure::quotient_of(kernel)?,
-                FOLD_LINE => secure::fold_of(kernel, Fold::Line)?,
-                FOLD_CIRCLE_INTO_LINE => secure::fold_of(kernel, Fold::CircleIntoLine)?,
-                CONSTRAINT => constraints::constraint_of(kernel)?,
-                LOOKUP_FRACTIONS => lookup::fractions_of(kernel)?,
-                SUM_ROWS => lookup::sum_of(kernel)?,
-                PREFIX_SUM => lookup::prefix_of(kernel)?,
-                other => {
-                    return Err(format!(
-                        "this prover has no operation {other:?}, which {name} is for"
-                    ))
-                }
-            };
-            if !seen.insert(described.clone()) {
-                return Err(format!("two kernels for {described}"));
-            }
-            wanted.push((what, name));
-        }
+        let Read {
+            manifest,
+            source_path,
+            hash,
+            ..
+        } = read;
+        let wanted = wanted_of(&manifest.kernels)?;
 
         let library_path = library_of(&source_path, &hash, build_dir, compiler)?;
         let library = Library::open(&library_path)?;
@@ -531,11 +652,24 @@ impl KernelPack {
             lookup_rows: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             constraints: BTreeMap::new(),
             constraint_rows: AtomicU64::new(0),
-            tinygrad: manifest.tinygrad,
+            device_compress: BTreeMap::new(),
+            device_layers: BTreeMap::new(),
+            device_scales: BTreeMap::new(),
+            device_constraints: BTreeMap::new(),
+            device: None,
+            device_work: AtomicU64::new(0),
+            tinygrad,
             source_hash: hash,
             _library: library,
         };
-        for (what, name) in wanted {
+        for (what, kernel) in wanted {
+            let name = &kernel.function;
+            if kernel.global.is_some() || kernel.local.is_some() || kernel.image.is_some() {
+                return Err(format!(
+                    "{name} is said to be launched or to have an image, as a device's kernel is, \
+                     in a pack for the CPU"
+                ));
+            }
             let address = pack._library.function(name)?;
             // SAFETY, for each: the address is a function's, of the library
             // this pack holds for as long as it holds the function. That it
@@ -597,6 +731,7 @@ impl KernelPack {
                     base,
                     secure,
                     order,
+                    ..
                 } => {
                     let kernel =
                         constraints::ConstraintKernel::new(address, values, base, secure, order);
@@ -605,6 +740,223 @@ impl KernelPack {
             }
         }
         Ok(pack)
+    }
+
+    /// The pack in `pack_dir` for the CPU, and with it the pack for
+    /// `device` that is beside it: [`CPU`], which is [`KernelPack::open`],
+    /// or [`CUDA`], whose pack is in `pack_dir/cuda`.
+    pub fn open_on(pack_dir: &Path, build_dir: &Path, device: &str) -> Result<Self, String> {
+        let mut pack = Self::open(pack_dir, build_dir)?;
+        match device {
+            CPU => {}
+            CUDA => pack.attach_device(&pack_dir.join("cuda"))?,
+            other => {
+                return Err(format!(
+                    "unknown device {other:?}: the devices are {CPU:?} and {CUDA:?}"
+                ))
+            }
+        }
+        Ok(pack)
+    }
+
+    /// The pack in `pack_dir` for the CPU, and with it the pack of the
+    /// device the environment names, if it names one: [`DEVICE_VARIABLE`],
+    /// and [`DEVICE_PACK_VARIABLE`] for a device's pack that is somewhere
+    /// else than beside the CPU's.
+    pub fn open_for_environment(pack_dir: &Path, build_dir: &Path) -> Result<Self, String> {
+        let named = |variable: &str| match std::env::var(variable) {
+            Ok(value) if !value.trim().is_empty() => Some(value),
+            _ => None,
+        };
+        let device = named(DEVICE_VARIABLE).unwrap_or_else(|| CPU.into());
+        match named(DEVICE_PACK_VARIABLE) {
+            Some(elsewhere) if device != CPU => {
+                let mut pack = Self::open(pack_dir, build_dir)?;
+                pack.attach_device(Path::new(&elsewhere))
+                    .map_err(|why| format!("{DEVICE_PACK_VARIABLE}: {why}"))?;
+                if pack.device() != Some(device.as_str()) {
+                    return Err(format!(
+                        "{DEVICE_PACK_VARIABLE} names a pack for {}, and {DEVICE_VARIABLE} the \
+                         device {device}",
+                        pack.device().unwrap_or(CPU)
+                    ));
+                }
+                Ok(pack)
+            }
+            _ => Self::open_on(pack_dir, build_dir, &device)
+                .map_err(|why| format!("{DEVICE_VARIABLE}: {why}")),
+        }
+    }
+
+    /// Adds the kernels of the device's pack in `device_dir` to this pack,
+    /// and opens the device. From then on what the device's pack has a
+    /// kernel for is done on the device, at the sizes it has them for.
+    ///
+    /// Refused: a pack that is not for a device this prover has; one
+    /// compiled for a newer card than the machine's, or written by another
+    /// tinygrad than this pack was; a file of images that is not the one
+    /// the manifest hashed; a kernel this prover does not know, or one
+    /// whose arguments or launch are not what its operation takes. A second
+    /// device's pack is refused too.
+    pub fn attach_device(&mut self, device_dir: &Path) -> Result<(), String> {
+        if let Some((device, _)) = &self.device {
+            return Err(format!("the pack has kernels for {device} already"));
+        }
+        let Read {
+            manifest, source, ..
+        } = Read::of(device_dir, true)?;
+        let manifest = &manifest;
+        if manifest.device != CUDA || manifest.language != "PTX" {
+            return Err(format!(
+                "the kernels in {} are {} for the device {}; the devices this prover has beyond \
+                 the CPU are CUDA cards, whose kernels are PTX",
+                device_dir.display(),
+                manifest.language,
+                manifest.device
+            ));
+        }
+        if manifest.tinygrad != self.tinygrad {
+            return Err(format!(
+                "the kernels in {} were written by tinygrad {}, and the CPU's by {}: write both \
+                 again",
+                device_dir.display(),
+                manifest.tinygrad,
+                self.tinygrad
+            ));
+        }
+        let needs = manifest
+            .arch
+            .as_deref()
+            .and_then(|arch| arch.strip_prefix("sm_"))
+            .and_then(|number| number.parse::<u32>().ok())
+            .ok_or_else(|| {
+                format!(
+                    "{} does not say what card its kernels were compiled for",
+                    device_dir.display()
+                )
+            })?;
+        let wanted = wanted_of(&manifest.kernels)?;
+        let card = cuda::device()?;
+        if card.capability() < needs {
+            return Err(format!(
+                "the kernels in {} were compiled for a card of compute capability {needs}, and \
+                 this machine's {} is of {}: write the kernels again on this machine",
+                device_dir.display(),
+                card.name(),
+                card.capability()
+            ));
+        }
+        let images = Arc::new(source);
+        for (what, record) in wanted {
+            let name = &record.function;
+            let (Some(global), Some(local), Some(image)) =
+                (record.global, record.local, record.image)
+            else {
+                return Err(format!(
+                    "{name} does not say how it is launched or where its image is"
+                ));
+            };
+            let sizes = record.arguments.iter().map(|argument| argument.size);
+            let kernel = cuda::Kernel::new(name, &images, image, global, local, sizes.collect())?;
+            match what {
+                Wanted::Compress(log_rows, order) => {
+                    self.device_compress
+                        .insert(log_rows, blake2s::CardCompress { kernel, order });
+                }
+                Wanted::Layer(direction, log_size, layer) => {
+                    self.device_layers
+                        .insert((direction, log_size, layer), kernel);
+                }
+                Wanted::Scale(log_size) => {
+                    self.device_scales.insert(log_size, kernel);
+                }
+                Wanted::Fold(kind, log_rows, order) => {
+                    self.folds
+                        .insert((kind, log_rows), secure::Ordered::on_card(kernel, order));
+                }
+                Wanted::Numerators(log_rows, columns, order) => {
+                    self.numerators
+                        .insert((log_rows, columns), secure::Ordered::on_card(kernel, order));
+                }
+                Wanted::Quotient(log_rows, order) => {
+                    self.quotients
+                        .insert(log_rows, secure::Ordered::on_card(kernel, order));
+                }
+                Wanted::Fractions(log_rows, entries, order) => {
+                    self.fractions
+                        .insert((log_rows, entries), secure::Ordered::on_card(kernel, order));
+                }
+                Wanted::Constraint {
+                    structure,
+                    log_rows,
+                    values,
+                    base,
+                    secure,
+                    order,
+                } => {
+                    let kernel = constraints::ConstraintKernel::on_card(
+                        kernel, log_rows, values, base, secure, order,
+                    );
+                    self.device_constraints.insert(structure, kernel);
+                }
+                Wanted::InnerProduct(_) | Wanted::SumRows(..) | Wanted::PrefixSum(..) => {
+                    return Err(format!(
+                        "{name} is a sum, which this prover does with the CPU's kernels"
+                    ));
+                }
+            }
+        }
+        self.device = Some((manifest.device.clone(), card.name().to_owned()));
+        Ok(())
+    }
+
+    /// The device whose pack this one has beside the CPU's, by its name, if
+    /// it has one.
+    pub fn device(&self) -> Option<&str> {
+        self.device.as_ref().map(|(device, _)| device.as_str())
+    }
+
+    /// What that device is, as its driver names it.
+    pub fn device_name(&self) -> Option<&str> {
+        self.device.as_ref().map(|(_, name)| name.as_str())
+    }
+
+    /// How much this pack's kernels for a device have done: rows, each
+    /// counted as the driver that did them counts its own.
+    pub fn device_work(&self) -> u64 {
+        self.device_work.load(Ordering::Relaxed)
+    }
+
+    /// How many kernels this process has launched on the device, and how
+    /// many bytes it has sent to the device and fetched from it. Nothing
+    /// before a device's pack was attached.
+    pub fn device_traffic(&self) -> (u64, u64, u64) {
+        match (&self.device, cuda::device()) {
+            (Some(_), Ok(card)) => card.counts(),
+            _ => (0, 0, 0),
+        }
+    }
+
+    /// How long this process has spent in copies to the device, and in
+    /// copies from it, in seconds. A copy from the device waits for the
+    /// kernels launched before it, so their running is in the second.
+    pub fn device_seconds(&self) -> (f64, f64) {
+        match (&self.device, cuda::device()) {
+            (Some(_), Ok(card)) => card.seconds(),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// What a driver ends with: `work` counted if a device did it, and
+    /// whatever went wrong on the device while it was done. A driver's
+    /// threads launch kernels and cannot say that one failed; the device
+    /// keeps the failure, and here it is the driver's.
+    fn device_done(&self, on_device: bool, work: usize) -> Result<(), String> {
+        if !on_device {
+            return Ok(());
+        }
+        self.device_work.fetch_add(work as u64, Ordering::Relaxed);
+        cuda::device()?.failure()
     }
 
     /// The tinygrad version that wrote the pack, as its manifest says.

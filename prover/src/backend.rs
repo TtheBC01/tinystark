@@ -16,6 +16,11 @@
 //! columns, and the constraints of a table whose pack has their kernels. A
 //! proof made on it is byte for byte the SIMD backend's, which a test holds
 //! it to.
+//!
+//! The kernels run on the CPU, or on the device the environment names: a
+//! CUDA card, where the pack has a card's kernels beside the CPU's. The
+//! backend is the same either way. It asks the pack for an operation, and
+//! the pack does it where it has the kernels for it.
 
 use stwo::core::air::accumulation::PointEvaluationAccumulator;
 use stwo::core::air::Component;
@@ -364,7 +369,9 @@ mod tinygrad {
                 }
             };
             let dir = Path::new(&named);
-            let pack = KernelPack::open(dir, &dir.join("build"))
+            // With the kernels of the device the environment names, if it
+            // names one.
+            let pack = KernelPack::open_for_environment(dir, &dir.join("build"))
                 .map_err(|why| format!("{KERNEL_PACK_VARIABLE}: {why}"))?;
             // Two threads may both have opened it: the first's is kept.
             Self::use_kernels_if_none(pack).map_err(|why| format!("{KERNEL_PACK_VARIABLE}: {why}"))
@@ -378,7 +385,10 @@ mod tinygrad {
                 return;
             }
             let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let pack = KernelPack::open(
+            // On the device the environment names, if it names one: these
+            // tests then hold that device's kernels to the SIMD backend's
+            // proofs.
+            let pack = KernelPack::open_for_environment(
                 &here.join("tests/data/kernels"),
                 &here.join("target/tmp/kernels-build"),
             )

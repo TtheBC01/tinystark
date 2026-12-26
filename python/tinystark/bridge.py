@@ -195,6 +195,9 @@ PROVER_NAME = "tinystark-prover"
 BACKEND_SIMD = "simd"
 BACKEND_TINYGRAD = "tinygrad"
 BACKENDS = (BACKEND_SIMD, BACKEND_TINYGRAD)
+# The devices the tinygrad backend's kernels can run on, by tinygrad's names
+# for them.
+DEVICES = ("CPU", "CUDA")
 # Where a model set up for the tinygrad backend keeps its kernel pack, in
 # its directory.
 KERNELS_DIR = "kernels"
@@ -251,6 +254,12 @@ class Prover:
     says nothing. ``kernels`` is the directory of the kernel pack the
     tinygrad backend computes with, which :mod:`tinystark.kernels` writes;
     :func:`setup` with ``backend="tinygrad"`` writes one and names it.
+
+    ``device`` names the device the tinygrad backend's kernels run on, by
+    tinygrad's name for it: ``"CPU"``, or ``"CUDA"`` for a card, whose
+    kernels are in the pack's ``cuda`` directory. Left out, it is the
+    prover's own choice: what ``TINYSTARK_DEVICE`` says, and the CPU when
+    that says nothing.
     """
 
     def __init__(
@@ -259,14 +268,20 @@ class Prover:
         *,
         backend: str | None = None,
         kernels: Path | None = None,
+        device: str | None = None,
     ) -> None:
         if backend is not None and backend not in BACKENDS:
             raise ValueError(f"backend must be one of {BACKENDS}, not {backend!r}")
         if kernels is not None and backend != BACKEND_TINYGRAD:
             raise ValueError("kernels are the tinygrad backend's: backend must be 'tinygrad'")
+        if device is not None and device not in DEVICES:
+            raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
+        if device is not None and backend != BACKEND_TINYGRAD:
+            raise ValueError("a device is the tinygrad backend's: backend must be 'tinygrad'")
         self.binary = Path(binary) if binary is not None else default_prover_path()
         self.backend = backend
         self.kernels = Path(kernels) if kernels is not None else None
+        self.device = device
 
     def _environment(self) -> dict[str, str] | None:
         """The environment the prover runs in: this process's, with the
@@ -277,6 +292,10 @@ class Prover:
         environment["TINYSTARK_BACKEND"] = self.backend
         if self.kernels is not None:
             environment["TINYSTARK_KERNEL_PACK"] = str(self.kernels)
+        if self.device is not None:
+            environment["TINYSTARK_DEVICE"] = self.device
+            # The device's pack is the one beside these kernels.
+            environment.pop("TINYSTARK_DEVICE_PACK", None)
         return environment
 
     def _run(self, *args: str) -> subprocess.CompletedProcess:
@@ -348,17 +367,23 @@ def _prover_on(
     *,
     write_kernels: bool,
     matmul: str | None = None,
+    device: str | None = None,
 ) -> Prover:
     """The prover that computes on ``backend`` for the model in ``model_dir``:
     ``prover`` itself where no backend is named, and otherwise its binary on
-    that backend.
+    that backend, with its kernels on ``device``.
 
     The tinygrad backend computes with the kernel pack in the model's
     directory. ``write_kernels`` says whether to write it now, which is where
     tinygrad's code generator runs, or to ask that it is there. A pack is
     written for the model: the prover says what its constraints are, under
-    ``matmul``, and the pack has a kernel for each.
+    ``matmul``, and the pack has a kernel for each. With a ``device`` other
+    than the CPU, that device's pack is written beside it, or asked for.
     """
+    if device is not None and device not in DEVICES:
+        raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
+    if device is not None and backend != BACKEND_TINYGRAD:
+        raise ValueError("a device is the tinygrad backend's: backend must be 'tinygrad'")
     if backend is None:
         return prover or Prover()
     if backend not in BACKENDS:
@@ -375,13 +400,19 @@ def _prover_on(
         result = Prover(binary)._run("symbols", str(model_dir), *choice)
         if result.returncode != 0:
             raise ProverError(f"reading the model's constraints failed: {result.stderr.strip()}")
-        kernels.write_pack(pack, kernels.parse_structures(result.stdout))
+        kernels.write_pack(pack, kernels.parse_structures(result.stdout), device or kernels.CPU)
     elif not (pack / kernels.MANIFEST_FILE).is_file():
         raise ProverError(
             f"{model_dir} has no kernels for the tinygrad backend. Set the model up with "
             'backend="tinygrad", which writes them'
         )
-    return Prover(binary, backend=backend, kernels=pack)
+    beside = kernels.DEVICE_DIRECTORIES.get(device or kernels.CPU)
+    if beside is not None and not (pack / beside / kernels.MANIFEST_FILE).is_file():
+        raise ProverError(
+            f"{model_dir} has no kernels for the device {device}. Set the model up with "
+            f'backend="tinygrad" and device="{device}", which writes them'
+        )
+    return Prover(binary, backend=backend, kernels=pack, device=device)
 
 
 def setup(
@@ -392,6 +423,7 @@ def setup(
     matmul: str = MATMUL_CHECK,
     prover: Prover | None = None,
     backend: str | None = None,
+    device: str | None = None,
 ) -> Path:
     """Writes the description to ``model_dir``, computes the model commitment
     and returns the path of ``commitment.json``.
@@ -419,6 +451,13 @@ def setup(
     :func:`prove_chain` with the same ``backend`` then find them there and
     need no tinygrad. The commitment is the same file whichever backend
     computes it.
+
+    ``device`` names the device the tinygrad backend's kernels run on, as
+    :class:`Prover` has it. With ``"CUDA"``, the kernels for the card are
+    written too, into ``model_dir/kernels/cuda``, which needs NVRTC, of the
+    CUDA toolkit; the prover itself needs only the card's driver. Columns
+    stay in the prover's own memory, and the card is sent what it is
+    quicker at: see ``docs/TINYGRAD_BACKEND.md``.
     """
     if matmul not in MATMUL_CHOICES:
         raise ValueError(f"matmul must be one of {MATMUL_CHOICES}, not {matmul!r}")
@@ -433,7 +472,9 @@ def setup(
         )
     model_dir = Path(model_dir)
     description.write(model_dir)
-    prover = _prover_on(backend, prover, model_dir, write_kernels=True, matmul=matmul)
+    prover = _prover_on(
+        backend, prover, model_dir, write_kernels=True, matmul=matmul, device=device
+    )
     result = prover.setup(model_dir, parameters, matmul=matmul)
     if result.returncode != 0:
         raise ProverError(f"setup failed: {result.stderr.strip()}")
@@ -441,7 +482,12 @@ def setup(
 
 
 def prove_chain(
-    model_dir: Path, run_dir: Path, *, prover: Prover | None = None, backend: str | None = None
+    model_dir: Path,
+    run_dir: Path,
+    *,
+    prover: Prover | None = None,
+    backend: str | None = None,
+    device: str | None = None,
 ) -> Path:
     """Proves a chain on the run that :func:`~tinystark.run_chain` wrote
     to ``run_dir``, against the chain set up in ``model_dir``, and returns
@@ -453,10 +499,10 @@ def prove_chain(
     each segment up once for all of them, give them all to
     ``Prover().prove(model_dir, *run_dirs)``.
 
-    ``backend`` is as :func:`setup` has it. The proofs are the same bytes
-    on any.
+    ``backend`` and ``device`` are as :func:`setup` has them. The proofs are
+    the same bytes on any.
     """
-    prover = _prover_on(backend, prover, Path(model_dir), write_kernels=False)
+    prover = _prover_on(backend, prover, Path(model_dir), write_kernels=False, device=device)
     result = prover.prove(Path(model_dir), Path(run_dir))
     if result.returncode != 0:
         raise ProverError(f"prove failed: {result.stderr.strip()}")
@@ -471,16 +517,18 @@ def prove(
     *,
     prover: Prover | None = None,
     backend: str | None = None,
+    device: str | None = None,
 ) -> Path:
     """Writes the witness to ``run_dir``, proves it against the model in
     ``model_dir`` and returns the path of ``proof.bin``.
 
-    ``backend`` is as :func:`setup` has it: with ``"tinygrad"``, the model
-    was set up with it, and its kernels are in ``model_dir``. The proof is
-    the same bytes on any."""
+    ``backend`` and ``device`` are as :func:`setup` has them: with
+    ``"tinygrad"``, the model was set up with it, and its kernels are in
+    ``model_dir``; with a device, the model was set up for that device. The
+    proof is the same bytes on any."""
     run_dir = Path(run_dir)
     witness.write(run_dir, description)
-    prover = _prover_on(backend, prover, Path(model_dir), write_kernels=False)
+    prover = _prover_on(backend, prover, Path(model_dir), write_kernels=False, device=device)
     result = prover.prove(model_dir, run_dir)
     if result.returncode != 0:
         raise ProverError(f"prove failed: {result.stderr.strip()}")
