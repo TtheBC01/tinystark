@@ -7,10 +7,10 @@
 //!
 //! [`TinygradBackend`], behind the `tinygrad-backend` feature, is the other:
 //! the backend of `docs/TINYGRAD_BACKEND.md`, whose operations are to be
-//! kernels that tinygrad writes. It holds its columns as the SIMD backend
-//! does, and began as a **pass-through** that hands every operation to the
-//! SIMD backend. Operations are replaced one at a time, by the kernels of a
-//! kernel pack ([`crate::kernels`]). So far: the hashing of Merkle trees,
+//! kernels that tinygrad writes. It began as a **pass-through** that hands
+//! every operation to the SIMD backend, holding its columns as that backend
+//! does. Operations are replaced one at a time, by the kernels of a kernel
+//! pack ([`crate::kernels`]). So far: the hashing of Merkle trees,
 //! the FFT in both directions, the evaluation of a column at a point
 //! outside its domain, FRI's quotients and folds, the lookup argument's
 //! columns, and the constraints of a table whose pack has their kernels. A
@@ -21,6 +21,17 @@
 //! CUDA card, where the pack has a card's kernels beside the CPU's. The
 //! backend is the same either way. It asks the pack for an operation, and
 //! the pack does it where it has the kernels for it.
+//!
+//! Its columns of the base field are a type of its own, [`DeviceColumn`]:
+//! in host memory, on the device, or both. A commitment's columns are
+//! interpolated, extended and hashed on a device and left there, and what
+//! comes back is the hashes. What follows a commitment reads them there
+//! too: a column at a point, by weights the device makes and keeps, FRI's
+//! quotient, and FRI's folds, each left on the device in its turn. A
+//! table's constraints are evaluated there from its columns, and its
+//! lookup columns are made there, all but the last one's running sum
+//! (`docs/DEVICE_COLUMNS.md`). A column of a size the device has no
+//! kernels for is in host memory, and is the CPU's kernels' as before.
 
 use stwo::core::air::accumulation::PointEvaluationAccumulator;
 use stwo::core::air::Component;
@@ -32,8 +43,9 @@ use stwo::core::vcs_lifted::blake2_merkle::Blake2sMerkleChannel;
 use stwo::core::ColumnVec;
 use stwo::prover::backend::simd::column::BaseColumn;
 use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::backend::{BackendForChannel, ColumnOps};
-use stwo::prover::poly::circle::PolyOps;
+use stwo::prover::backend::{BackendForChannel, Col};
+use stwo::prover::poly::circle::{CircleEvaluation, PolyOps};
+use stwo::prover::poly::BitReversedOrder;
 use stwo::prover::{ComponentProver, DomainEvaluationAccumulator, Trace};
 use stwo_constraint_framework::{FrameworkComponent, FrameworkEval};
 
@@ -43,16 +55,24 @@ use crate::util::trace::Evaluation;
 
 /// A backend this prover can make a proof on.
 ///
-/// Its base-field columns are the SIMD backend's, in host memory, and so are
-/// its twiddles: the prover builds its columns once, as it always has, and
-/// hands them to whichever backend is asked for.
+/// The prover builds its columns once, as it always has: in host memory, as
+/// the SIMD backend holds a column. It hands each to whichever backend is
+/// asked for, which takes it as a column of its own. A backend's twiddles
+/// are the SIMD backend's.
 pub trait ProverBackend:
-    BackendForChannel<Blake2sMerkleChannel>
-    + ColumnOps<BaseField, Column = BaseColumn>
-    + PolyOps<Twiddles = Vec<u32>>
+    BackendForChannel<Blake2sMerkleChannel> + PolyOps<Twiddles = Vec<u32>>
 {
     /// The name the backend is chosen by.
     const NAME: &'static str;
+
+    /// A column the prover built, as a column of this backend's. The column
+    /// is moved, and nothing is copied.
+    fn column(values: BaseColumn) -> Col<Self, BaseField>;
+
+    /// An evaluation the prover built, as this backend holds one.
+    fn evaluation(eval: Evaluation) -> CircleEvaluation<Self, BaseField, BitReversedOrder> {
+        CircleEvaluation::new(eval.domain, Self::column(eval.values))
+    }
 
     /// A table's component, with the table's claimed sum, as something this
     /// backend can evaluate the constraints of.
@@ -65,21 +85,29 @@ pub trait ProverBackend:
     /// order given, as the constraints' `finalize_logup_in_pairs` has them.
     /// `threads` is how many the backend may use for this table.
     ///
-    /// The columns are made as the SIMD backend holds them, whatever the
-    /// backend: the prover hands a backend its columns that way.
+    /// The columns are the backend's own: it makes them, and they are
+    /// committed as it holds them.
     fn lookup_columns(
         log_size: u32,
         entries: &[Entry],
         relation: &Bus,
         threads: usize,
-    ) -> (ColumnVec<Evaluation>, SecureField) {
+    ) -> (
+        ColumnVec<CircleEvaluation<Self, BaseField, BitReversedOrder>>,
+        SecureField,
+    ) {
         let _ = threads;
-        logup_in_pairs(log_size, entries, relation)
+        let (columns, sum) = logup_in_pairs(log_size, entries, relation);
+        (columns.into_iter().map(Self::evaluation).collect(), sum)
     }
 }
 
 impl ProverBackend for SimdBackend {
     const NAME: &'static str = "simd";
+
+    fn column(values: BaseColumn) -> BaseColumn {
+        values
+    }
 
     fn component_prover<'a, E: FrameworkEval + Sync>(
         table: Table<'a, E>,
@@ -205,19 +233,25 @@ impl BackendChoice {
 }
 
 #[cfg(feature = "tinygrad-backend")]
+mod column;
+
+#[cfg(feature = "tinygrad-backend")]
+pub use column::{DeviceColumn, HashColumn, WeightColumn};
+#[cfg(feature = "tinygrad-backend")]
 pub use tinygrad::{calls, TinygradBackend, KERNEL_PACK_VARIABLE};
 
 #[cfg(feature = "tinygrad-backend")]
 mod tinygrad {
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, RwLock};
+    use std::sync::{Arc, Mutex, RwLock, Weak};
 
     use serde::{Deserialize, Serialize};
     use stwo::core::air::Component;
     use stwo::core::channel::Blake2sChannel;
-    use stwo::core::circle::{CirclePoint, Coset};
-    use stwo::core::constraints::coset_vanishing;
+    use stwo::core::circle::{CirclePoint, CirclePointIndex, Coset};
+    use stwo::core::constraints::{coset_vanishing, coset_vanishing_derivative};
     use stwo::core::fields::m31::BaseField;
     use stwo::core::fields::qm31::{SecureField, SECURE_EXTENSION_DEGREE};
     use stwo::core::pcs::quotients::{quotient_constants, ColumnSampleBatch};
@@ -256,9 +290,12 @@ mod tinygrad {
     };
     use stwo_constraint_framework::{FrameworkComponent, FrameworkEval, PREPROCESSED_TRACE_IDX};
 
-    use super::Evaluation as SimdEvaluation;
+    use super::column::{DeviceColumn, DomainPoints, HashColumn, Lent, WeightColumn};
     use super::{logup_in_pairs, Bus, Entry, ProverBackend, Table};
-    use crate::kernels::{Constraint, ConstraintValue, CONSTRAINT_LOG_ROWS};
+    use crate::kernels::{words_of, Constraint, ConstraintValue, CONSTRAINT_LOG_ROWS};
+    use crate::kernels::{CardColumn, DeviceQuotientTerm, WEIGHT_CONSTANTS};
+    use crate::kernels::{DeviceConstraint, DeviceConstraintValue};
+    use crate::kernels::{DeviceEvaluation, DeviceInterpolation, Direction, Placed};
     use crate::kernels::{Evaluation as KernelEvaluation, Interpolation, KernelPack};
     use crate::kernels::{Fold, QuotientTerm, MIN_SECURE_LOG_ROWS};
     use crate::kernels::{LookupEntry, LookupValue, Multiplicity, LOOKUP_ELEMENTS};
@@ -272,7 +309,11 @@ mod tinygrad {
     /// evaluated at a point outside its domain, FRI's quotients are made
     /// and its layers folded, a table's lookup columns are made, and its
     /// constraints are evaluated where the pack has their kernels. Every
-    /// other operation is still the SIMD backend's.
+    /// other operation is still the SIMD backend's, on the column in host
+    /// memory. A column of the base field is a [`DeviceColumn`], a layer of
+    /// a tree's hashes a [`HashColumn`], and a point's weights, which are
+    /// the one column of the extension field the proof library asks for, a
+    /// [`WeightColumn`].
     #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
     pub struct TinygradBackend;
 
@@ -407,30 +448,6 @@ mod tinygrad {
         }
     }
 
-    /// A column's values as the words the SIMD backend holds them in, with
-    /// nothing reduced: what the SIMD backend hashes.
-    fn words(column: &BaseColumn) -> &[u32] {
-        let values: &[BaseField] = column.as_slice();
-        const {
-            assert!(std::mem::size_of::<BaseField>() == std::mem::size_of::<u32>());
-            assert!(std::mem::align_of::<BaseField>() == std::mem::align_of::<u32>());
-        }
-        // SAFETY: a field element is one `u32` and nothing else
-        // (`repr(transparent)`), so the same memory is as many words, for
-        // the same borrow.
-        unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), values.len()) }
-    }
-
-    /// The same for a column that is written.
-    fn words_mut(column: &mut BaseColumn) -> &mut [u32] {
-        let values: &mut [BaseField] = column.as_mut_slice();
-        // SAFETY: as in `words`, for a unique borrow. Every `u32` is a
-        // value the column's type can hold: the SIMD backend's own
-        // arithmetic leaves any value up to P in one, and the kernels write
-        // none above P.
-        unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u32>(), values.len()) }
-    }
-
     /// A column of the extension field as the words the SIMD backend holds
     /// it in: for each 16 rows, their first coordinates, then their second,
     /// their third and their fourth.
@@ -461,21 +478,93 @@ mod tinygrad {
     /// Every value must be written before any is read. The FFT's driver
     /// writes every place of what it is given, which its tests hold it to
     /// with buffers that are full of other values beforehand.
-    unsafe fn unwritten(len: usize) -> BaseColumn {
-        <BaseColumn as Column<BaseField>>::uninitialized(len)
+    unsafe fn unwritten(len: usize) -> DeviceColumn {
+        // SAFETY: the caller's.
+        unsafe { <DeviceColumn as Column<BaseField>>::uninitialized(len) }
     }
 
     /// The four coordinates of a column of the extension field, each as
     /// the words the SIMD backend holds it in.
     fn four(column: &SecureColumnByCoords<TinygradBackend>) -> [&[u32]; SECURE_EXTENSION_DEGREE] {
-        column.columns.each_ref().map(words)
+        column.columns.each_ref().map(DeviceColumn::words)
     }
 
     /// The same for a column that is written.
     fn four_mut(
         column: &mut SecureColumnByCoords<TinygradBackend>,
     ) -> [&mut [u32]; SECURE_EXTENSION_DEGREE] {
-        column.columns.each_mut().map(words_mut)
+        column.columns.each_mut().map(DeviceColumn::words_mut)
+    }
+
+    /// The four coordinates of a column of the extension field, each where
+    /// it is: for a driver that reads a column on a device.
+    fn placed(
+        column: &SecureColumnByCoords<TinygradBackend>,
+    ) -> [&dyn Placed; SECURE_EXTENSION_DEGREE] {
+        column.columns.each_ref().map(|one| one as &dyn Placed)
+    }
+
+    /// Four coordinates a driver left on a device, as a column of the
+    /// extension field.
+    fn left_on_device(
+        made: [CardColumn; SECURE_EXTENSION_DEGREE],
+    ) -> SecureColumnByCoords<TinygradBackend> {
+        SecureColumnByCoords {
+            columns: made.map(DeviceColumn::on_device),
+        }
+    }
+
+    /// The coordinates of the points of the canonic domain of
+    /// `2^log_size` points, in its bit-reversed order, by the SIMD
+    /// backend's own walk of them: made once and shared by everything that
+    /// is made from them, for as long as any of it is kept. With a device
+    /// they are sent to it once, and kept there too.
+    fn domain_points(log_size: u32, kernels: &KernelPack) -> Arc<DomainPoints> {
+        static KNOWN: Mutex<BTreeMap<u32, Weak<DomainPoints>>> = Mutex::new(BTreeMap::new());
+        // Held while they are made: a second point's weights for the same
+        // domain wait for them here.
+        let mut known = KNOWN.lock().unwrap_or_else(|held| held.into_inner());
+        if let Some(points) = known.get(&log_size).and_then(Weak::upgrade) {
+            return points;
+        }
+        let domain = CanonicCoset::new(log_size).circle_domain();
+        // SAFETY: every vector of both is written below, before either is
+        // read.
+        let (mut x, mut y) = unsafe {
+            (
+                BaseColumn::uninitialized(domain.size()),
+                BaseColumn::uninitialized(domain.size()),
+            )
+        };
+        let walk = CircleDomainBitRevIterator::new(domain);
+        let each = x.data.len().div_ceil(worker_threads().max(1)).max(1 << 10);
+        std::thread::scope(|scope| {
+            let runs = x.data.chunks_mut(each).zip(y.data.chunks_mut(each));
+            for (run, (xs, ys)) in runs.enumerate() {
+                let from = walk.start_at(run * each);
+                scope.spawn(move || {
+                    for ((x, y), point) in xs.iter_mut().zip(ys).zip(from) {
+                        (*x, *y) = (point.x, point.y);
+                    }
+                });
+            }
+        });
+        let kept = |host: BaseColumn| match kernels.device() {
+            Some(_) => {
+                let card = kernels
+                    .keep_on_device(words_of(&host))
+                    .unwrap_or_else(|why| panic!("sending a domain's points to the device: {why}"));
+                DeviceColumn::in_both(host, card)
+            }
+            None => host.into(),
+        };
+        let points = Arc::new(DomainPoints {
+            x: kept(x),
+            y: kept(y),
+        });
+        known.retain(|_, points| points.strong_count() > 0);
+        known.insert(log_size, Arc::downgrade(&points));
+        points
     }
 
     /// A new column of the extension field for the kernels to fill.
@@ -586,129 +675,160 @@ mod tinygrad {
     }
 
     // -----------------------------------------------------------------------
-    // The same data under the other backend's name
+    // The backend's values as the SIMD backend's
     // -----------------------------------------------------------------------
+    //
+    // An operation left to the SIMD backend is handed that backend's types.
+    // A value that is owned is taken apart and put together again around
+    // the column in host memory, which is moved. One that is borrowed is
+    // lent: see [`Lent`]. One that is written has its columns taken out,
+    // and put back when the SIMD backend is done.
 
-    /// A type that is `Other` in all but name: every field has the same type
-    /// in both.
+    /// The twiddles as the SIMD backend's type of the same fields.
     ///
-    /// Stwo's types carry the backend as a parameter, and use it only to
-    /// name the types of their columns and twiddles. This backend's are the
-    /// SIMD backend's own: `BaseColumn`, `SecureColumn`, `Vec<Blake2sHash>`
-    /// and `Vec<u32>`. So a `CircleEvaluation<TinygradBackend, ..>` and a
-    /// `CircleEvaluation<SimdBackend, ..>` are the same fields in the same
-    /// struct, and one can be read as the other.
-    ///
-    /// # Safety
-    ///
-    /// Implement it only for a pair of instantiations of one generic type
-    /// whose fields have identical types in both. Rust does not promise that
-    /// two such instantiations are laid out alike. The compiler lays a struct
-    /// out from its fields' types alone; [`as_simd`] refuses at compile time
-    /// a pair whose sizes or alignments differ, and `same_place!` below a
-    /// pair with a nameable field at another offset. The proofs this backend
-    /// makes are held byte for byte to the SIMD backend's, which reads every
-    /// one of these types through such a view.
-    ///
-    /// A view is needed only where an operation is handed on to the SIMD
-    /// backend. One that this backend does itself reads the fields, and
-    /// needs none.
-    unsafe trait SameAs<Other> {}
-
-    // SAFETY, for each: one generic type, instantiated for the two backends,
-    // whose column and twiddle types are the same types.
-    unsafe impl SameAs<TwiddleTree<Simd>> for TwiddleTree<TinygradBackend> {}
-    unsafe impl SameAs<CircleCoefficients<Simd>> for CircleCoefficients<TinygradBackend> {}
-    unsafe impl SameAs<Evaluation<Simd>> for Evaluation<TinygradBackend> {}
-    unsafe impl SameAs<LineEvaluation<Simd>> for LineEvaluation<TinygradBackend> {}
-    unsafe impl SameAs<SecureEvaluation<Simd, BitReversedOrder>>
-        for SecureEvaluation<TinygradBackend, BitReversedOrder>
-    {
-    }
-    unsafe impl SameAs<SecureColumnByCoords<Simd>> for SecureColumnByCoords<TinygradBackend> {}
-    unsafe impl SameAs<BaseColumnPool<Simd>> for BaseColumnPool<TinygradBackend> {}
-    unsafe impl SameAs<DomainEvaluationAccumulator<Simd>>
-        for DomainEvaluationAccumulator<TinygradBackend>
-    {
-    }
-    unsafe impl<'a> SameAs<Trace<'a, Simd>> for Trace<'a, TinygradBackend> {}
-    // A reference to one is a reference to the other.
-    unsafe impl<'a> SameAs<&'a Evaluation<Simd>> for &'a Evaluation<TinygradBackend> {}
-
-    const fn same_layout<Ours, Theirs>() {
-        assert!(std::mem::size_of::<Ours>() == std::mem::size_of::<Theirs>());
-        assert!(std::mem::align_of::<Ours>() == std::mem::align_of::<Theirs>());
+    /// Stwo's twiddle tree carries the backend as a parameter, and uses it
+    /// only to name the type of the twiddles, which is `Vec<u32>` for both
+    /// backends: the two are one generic type whose fields have identical
+    /// types.
+    fn twiddles_as_simd(twiddles: &TwiddleTree<TinygradBackend>) -> &TwiddleTree<Simd> {
+        const {
+            type Ours = TwiddleTree<TinygradBackend>;
+            type Theirs = TwiddleTree<Simd>;
+            assert!(std::mem::size_of::<Ours>() == std::mem::size_of::<Theirs>());
+            assert!(std::mem::align_of::<Ours>() == std::mem::align_of::<Theirs>());
+            assert!(
+                std::mem::offset_of!(Ours, root_coset) == std::mem::offset_of!(Theirs, root_coset)
+            );
+            assert!(std::mem::offset_of!(Ours, twiddles) == std::mem::offset_of!(Theirs, twiddles));
+            assert!(
+                std::mem::offset_of!(Ours, itwiddles) == std::mem::offset_of!(Theirs, itwiddles)
+            );
+        }
+        // SAFETY: one generic type instantiated twice, with fields of
+        // identical types at the same places, which the lines above check
+        // at compile time. The borrow is the same borrow. Rust does not
+        // promise two such instantiations one layout; the compiler lays a
+        // struct out from its fields' types alone, and a layout that
+        // differed would fail the checks above.
+        unsafe { &*std::ptr::from_ref(twiddles).cast::<TwiddleTree<Simd>>() }
     }
 
-    // Where a field can be named from here, it is at the same place in both.
-    // With the sizes, that fixes every field of all of these types but the
-    // constraint accumulator, whose fields are private to the library.
-    macro_rules! same_place {
-        ($($ours:ty, $theirs:ty: $($field:ident),+;)*) => {
-            const _: () = {
-                $($(assert!(
-                    std::mem::offset_of!($ours, $field) == std::mem::offset_of!($theirs, $field)
-                );)+)*
-            };
+    fn lend_evaluation(eval: &Evaluation<TinygradBackend>) -> Lent<'_, Evaluation<Simd>> {
+        // SAFETY: the column taken is moved into the evaluation returned.
+        unsafe { Lent::of(|take| CircleEvaluation::new(eval.domain, take(eval.values.host()))) }
+    }
+
+    fn lend_coefficients(
+        poly: &CircleCoefficients<TinygradBackend>,
+    ) -> Lent<'_, CircleCoefficients<Simd>> {
+        // SAFETY: the column taken is moved into the polynomial returned.
+        unsafe { Lent::of(|take| CircleCoefficients::new(take(poly.coeffs.host()))) }
+    }
+
+    fn lend_secure(
+        column: &SecureColumnByCoords<TinygradBackend>,
+    ) -> Lent<'_, SecureColumnByCoords<Simd>> {
+        // SAFETY: the four columns taken are moved into the one returned.
+        unsafe {
+            Lent::of(|take| SecureColumnByCoords {
+                columns: column.columns.each_ref().map(|one| take(one.host())),
+            })
+        }
+    }
+
+    fn lend_secure_evaluation(
+        eval: &SecureEvaluation<TinygradBackend, BitReversedOrder>,
+    ) -> Lent<'_, SecureEvaluation<Simd, BitReversedOrder>> {
+        // SAFETY: the four columns taken are moved into the evaluation
+        // returned.
+        unsafe {
+            Lent::of(|take| {
+                let columns = eval.values.columns.each_ref().map(|one| take(one.host()));
+                SecureEvaluation::new(eval.domain, SecureColumnByCoords { columns })
+            })
+        }
+    }
+
+    fn lend_line(eval: &LineEvaluation<TinygradBackend>) -> Lent<'_, LineEvaluation<Simd>> {
+        // SAFETY: the four columns taken are moved into the line returned.
+        unsafe {
+            Lent::of(|take| {
+                let columns = eval.values.columns.each_ref().map(|one| take(one.host()));
+                LineEvaluation::new(eval.domain(), SecureColumnByCoords { columns })
+            })
+        }
+    }
+
+    fn lend_poly(poly: &Poly<TinygradBackend>) -> Lent<'_, Poly<Simd>> {
+        // SAFETY: the columns taken are moved into the polynomial returned.
+        unsafe {
+            Lent::of(|take| {
+                Poly::new(
+                    poly.coeffs
+                        .as_ref()
+                        .map(|kept| CircleCoefficients::new(take(kept.coeffs.host()))),
+                    CircleEvaluation::new(poly.evals.domain, take(poly.evals.values.host())),
+                )
+            })
+        }
+    }
+
+    /// `with` on a column of the extension field as the SIMD backend's, to
+    /// be written: its four columns are taken out for it and put back
+    /// after, whether `with` returns or not.
+    fn with_simd_mut<R>(
+        column: &mut SecureColumnByCoords<TinygradBackend>,
+        with: impl FnOnce(&mut SecureColumnByCoords<Simd>) -> R,
+    ) -> R {
+        struct PutBack<'a> {
+            ours: &'a mut SecureColumnByCoords<TinygradBackend>,
+            theirs: SecureColumnByCoords<Simd>,
+        }
+        impl Drop for PutBack<'_> {
+            fn drop(&mut self) {
+                for (ours, theirs) in self.ours.columns.iter_mut().zip(&mut self.theirs.columns) {
+                    std::mem::swap(ours.host_mut(), theirs);
+                }
+            }
+        }
+        let none = || BaseColumn {
+            data: Vec::new(),
+            length: 0,
         };
+        let theirs = SecureColumnByCoords {
+            columns: column
+                .columns
+                .each_mut()
+                .map(|one| std::mem::replace(one.host_mut(), none())),
+        };
+        let mut taken = PutBack {
+            ours: column,
+            theirs,
+        };
+        with(&mut taken.theirs)
     }
-
-    same_place! {
-        TwiddleTree<TinygradBackend>, TwiddleTree<Simd>: root_coset, twiddles, itwiddles;
-        CircleCoefficients<TinygradBackend>, CircleCoefficients<Simd>: coeffs;
-        Evaluation<TinygradBackend>, Evaluation<Simd>: domain, values;
-        LineEvaluation<TinygradBackend>, LineEvaluation<Simd>: values;
-        SecureEvaluation<TinygradBackend, BitReversedOrder>,
-            SecureEvaluation<Simd, BitReversedOrder>: domain, values;
-        SecureColumnByCoords<TinygradBackend>, SecureColumnByCoords<Simd>: columns;
-        Trace<'static, TinygradBackend>, Trace<'static, Simd>: polys;
-    }
-
-    /// `value` as the SIMD backend's type of the same fields.
-    fn as_simd<Ours: SameAs<Theirs>, Theirs>(value: &Ours) -> &Theirs {
-        const { same_layout::<Ours, Theirs>() };
-        // SAFETY: `SameAs` says the two are one generic type with fields of
-        // identical types, and the line above that they agree in size and
-        // alignment. The borrow is the same borrow.
-        unsafe { &*std::ptr::from_ref(value).cast::<Theirs>() }
-    }
-
-    fn as_simd_mut<Ours: SameAs<Theirs>, Theirs>(value: &mut Ours) -> &mut Theirs {
-        const { same_layout::<Ours, Theirs>() };
-        // SAFETY: as in `as_simd`, for a unique borrow.
-        unsafe { &mut *std::ptr::from_mut(value).cast::<Theirs>() }
-    }
-
-    fn slice_as_simd<Ours: SameAs<Theirs>, Theirs>(values: &[Ours]) -> &[Theirs] {
-        const { same_layout::<Ours, Theirs>() };
-        // SAFETY: as in `as_simd`, for each element; the length is the
-        // slice's own.
-        unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Theirs>(), values.len()) }
-    }
-
-    // Owned values are taken apart and put together again: no view is needed.
 
     fn evaluation_to_simd(eval: Evaluation<TinygradBackend>) -> Evaluation<Simd> {
-        CircleEvaluation::new(eval.domain, eval.values)
+        CircleEvaluation::new(eval.domain, eval.values.into_host())
     }
 
     fn evaluation_from_simd(eval: Evaluation<Simd>) -> Evaluation<TinygradBackend> {
-        CircleEvaluation::new(eval.domain, eval.values)
+        CircleEvaluation::new(eval.domain, eval.values.into())
     }
 
     fn coefficients_to_simd(poly: CircleCoefficients<TinygradBackend>) -> CircleCoefficients<Simd> {
-        CircleCoefficients::new(poly.coeffs)
+        CircleCoefficients::new(poly.coeffs.into_host())
     }
 
     fn coefficients_from_simd(
         poly: CircleCoefficients<Simd>,
     ) -> CircleCoefficients<TinygradBackend> {
-        CircleCoefficients::new(poly.coeffs)
+        CircleCoefficients::new(poly.coeffs.into())
     }
 
     fn secure_to_simd(column: SecureColumnByCoords<TinygradBackend>) -> SecureColumnByCoords<Simd> {
         SecureColumnByCoords {
-            columns: column.columns,
+            columns: column.columns.map(DeviceColumn::into_host),
         }
     }
 
@@ -716,7 +836,7 @@ mod tinygrad {
         column: SecureColumnByCoords<Simd>,
     ) -> SecureColumnByCoords<TinygradBackend> {
         SecureColumnByCoords {
-            columns: column.columns,
+            columns: column.columns.map(DeviceColumn::from),
         }
     }
 
@@ -735,29 +855,29 @@ mod tinygrad {
     // -----------------------------------------------------------------------
 
     impl ColumnOps<BaseField> for TinygradBackend {
-        type Column = BaseColumn;
+        type Column = DeviceColumn;
 
         fn bit_reverse_column(column: &mut Self::Column) {
             count(&calls::BIT_REVERSE);
-            <Simd as ColumnOps<BaseField>>::bit_reverse_column(column);
+            <Simd as ColumnOps<BaseField>>::bit_reverse_column(column.host_mut());
         }
     }
 
     impl ColumnOps<SecureField> for TinygradBackend {
-        type Column = SecureColumn;
+        type Column = WeightColumn;
 
         fn bit_reverse_column(column: &mut Self::Column) {
             count(&calls::BIT_REVERSE);
-            <Simd as ColumnOps<SecureField>>::bit_reverse_column(column);
+            <Simd as ColumnOps<SecureField>>::bit_reverse_column(column.host_mut());
         }
     }
 
     impl ColumnOps<Blake2sHash> for TinygradBackend {
-        type Column = Vec<Blake2sHash>;
+        type Column = HashColumn;
 
         fn bit_reverse_column(column: &mut Self::Column) {
             count(&calls::BIT_REVERSE);
-            <Simd as ColumnOps<Blake2sHash>>::bit_reverse_column(column);
+            <Simd as ColumnOps<Blake2sHash>>::bit_reverse_column(column.hashes_mut());
         }
     }
 
@@ -795,15 +915,49 @@ mod tinygrad {
             point: CirclePoint<SecureField>,
         ) -> SecureField {
             count(&calls::EVAL_AT_POINT);
-            Simd::eval_at_point(as_simd(poly), point)
+            Simd::eval_at_point(&lend_coefficients(poly), point)
         }
 
+        /// A point's weights for a domain. Where the device has the
+        /// kernels they are made there, from the domain's points, and left
+        /// there for the columns that are summed with them. Otherwise they
+        /// are the SIMD backend's, in host memory.
         fn barycentric_weights(
             coset: CanonicCoset,
             p: CirclePoint<SecureField>,
         ) -> Col<Self, SecureField> {
             count(&calls::BARYCENTRIC_WEIGHTS);
-            Simd::barycentric_weights(coset, p)
+            let log_size = coset.log_size();
+            let rows = 1usize << log_size;
+            // A domain of one of the SIMD backend's vectors has its weights
+            // made another way by that backend, a point at a time.
+            let on_device = log_size > MIN_INNER_PRODUCT_LOG_ROWS
+                && Self::kernels().is_some_and(|kernels| kernels.device_weights(rows));
+            if !on_device {
+                return Simd::barycentric_weights(coset, p).into();
+            }
+            let kernels = Self::kernels_for("making a point's weights");
+            let points = domain_points(log_size, &kernels);
+            // What every weight of the domain is a multiple of, as the SIMD
+            // backend makes it: the domain's vanishing polynomial at the
+            // point, over its derivative's part at the domain's first point.
+            let first = coset.circle_domain().at(0).into_ef::<SecureField>();
+            let derivative = coset_vanishing_derivative(
+                Coset::new(CirclePointIndex::generator(), log_size),
+                first,
+            );
+            let scale = coset_vanishing(coset.coset, p) / (-(first.y + first.y) * derivative);
+            let mut constants = [0u32; WEIGHT_CONSTANTS];
+            for (into, value) in constants
+                .chunks_exact_mut(SECURE_EXTENSION_DEGREE)
+                .zip([p.x, p.y, scale])
+            {
+                into.copy_from_slice(&coordinates(value));
+            }
+            let (weights, log_block) = kernels
+                .weights_on_device(&points.x, &points.y, constants, rows)
+                .unwrap_or_else(|why| panic!("making a point's weights: {why}"));
+            WeightColumn::on_device(weights, log_block, points)
         }
 
         /// The sum of the column's values times the weights, as the SIMD
@@ -814,16 +968,42 @@ mod tinygrad {
             weights: &Col<Self, SecureField>,
         ) -> SecureField {
             count(&calls::BARYCENTRIC_EVAL_AT_POINT);
+            // Weights a device made are on the device, and the column is
+            // summed with them there, where it is. Weights the device had
+            // no room to keep are summed with as the SIMD backend's are,
+            // below: they are not sent back for every column.
+            let there = weights
+                .device()
+                .filter(|on_device| on_device.weights.is_on_device());
+            if let Some(on_device) = there {
+                let rows = evals.domain.size();
+                assert!(
+                    rows <= evals.values.len() && rows == weights.len(),
+                    "evaluating at a point: fewer values or weights than the domain has points"
+                );
+                let sum = Self::kernels_for("evaluating at a point")
+                    .inner_product_on_device(
+                        &evals.values,
+                        &on_device.weights,
+                        on_device.log_block,
+                        rows,
+                    )
+                    .unwrap_or_else(|why| panic!("evaluating at a point: {why}"));
+                // The kernel's four values are below P: a field element each.
+                return SecureField::from_m31_array(sum.map(BaseField::from_u32_unchecked));
+            }
+            let weights = weights.host();
             let vectors = evals
                 .domain
                 .size()
                 .div_ceil(1 << MIN_INNER_PRODUCT_LOG_ROWS);
+            let held = &evals.values.host().data;
             assert!(
-                vectors <= evals.values.data.len() && vectors <= weights.data.len(),
+                vectors <= held.len() && vectors <= weights.data.len(),
                 "evaluating at a point: fewer values or weights than the domain has points"
             );
             let values: &[u32] = {
-                let held = &evals.values.data[..vectors];
+                let held = &held[..vectors];
                 const {
                     assert!(
                         std::mem::size_of::<stwo::prover::backend::simd::m31::PackedBaseField>()
@@ -854,12 +1034,16 @@ mod tinygrad {
             twiddles: &TwiddleTree<Self>,
         ) -> SecureField {
             count(&calls::EVAL_AT_POINT_BY_FOLDING);
-            Simd::eval_at_point_by_folding(as_simd(evals), point, as_simd(twiddles))
+            Simd::eval_at_point_by_folding(
+                &lend_evaluation(evals),
+                point,
+                twiddles_as_simd(twiddles),
+            )
         }
 
         fn extend(poly: &CircleCoefficients<Self>, log_size: u32) -> CircleCoefficients<Self> {
             count(&calls::EXTEND);
-            coefficients_from_simd(Simd::extend(as_simd(poly), log_size))
+            coefficients_from_simd(Simd::extend(&lend_coefficients(poly), log_size))
         }
 
         fn evaluate(
@@ -941,47 +1125,83 @@ mod tinygrad {
 
     /// Each column interpolated: the proof library's `interpolate`, for many
     /// at once. One of fewer than 2^5 values is the SIMD backend's to do.
+    ///
+    /// A column of a size the device interpolates is interpolated there,
+    /// read where it is, and its coefficients are left there. The others
+    /// are the CPU's kernels', at the same time.
     fn interpolate_with_kernels(
         columns: Vec<Evaluation<TinygradBackend>>,
         twiddles: &TwiddleTree<TinygradBackend>,
     ) -> Vec<CircleCoefficients<TinygradBackend>> {
-        // Each column with where its coefficients go: the SIMD
-        // backend's result at once for a small one, and a new column
-        // for the kernels to fill for the others.
-        let mut columns: Vec<(Evaluation<TinygradBackend>, Option<BaseColumn>)> = columns
+        let kernels = TinygradBackend::kernels_for("interpolating");
+        // Each column with where its coefficients go: a new column for the
+        // CPU's kernels to fill, or nowhere yet, for the device's and for
+        // the SIMD backend's.
+        let mut columns: Vec<(Evaluation<TinygradBackend>, Option<DeviceColumn>)> = columns
             .into_iter()
             .map(|eval| {
+                let log_size = eval.domain.log_size();
+                let by_the_cpus = log_size >= MIN_FFT_LOG_SIZE
+                    && !kernels.device_transforms(Direction::Interpolate, log_size);
                 // SAFETY: the kernels write all of it below, or stop the
                 // process with what went wrong.
-                let made = (eval.domain.log_size() >= MIN_FFT_LOG_SIZE)
-                    .then(|| unsafe { unwritten(eval.values.len()) });
+                let made = by_the_cpus.then(|| unsafe { unwritten(eval.values.len()) });
                 (eval, made)
             })
             .collect();
         let mut asked: Vec<Interpolation<'_>> = Vec::new();
+        let mut of_the_device: Vec<DeviceInterpolation<'_>> = Vec::new();
         for (eval, made) in &mut columns {
-            let Some(made) = made else {
-                continue;
-            };
             let domain = eval.domain;
-            asked.push(Interpolation {
-                values: words_mut(&mut eval.values),
-                coefficients: words_mut(made),
-                line: domain_line_twiddles_from_tree(domain, &twiddles.itwiddles),
-                inverse_size: BaseField::from(domain.size()).inverse().0,
-            });
+            if domain.log_size() < MIN_FFT_LOG_SIZE {
+                continue;
+            }
+            let line = domain_line_twiddles_from_tree(domain, &twiddles.itwiddles);
+            let inverse_size = BaseField::from(domain.size()).inverse().0;
+            match made {
+                Some(made) => asked.push(Interpolation {
+                    values: eval.values.words_mut(),
+                    coefficients: made.words_mut(),
+                    line,
+                    inverse_size,
+                }),
+                None => of_the_device.push(DeviceInterpolation {
+                    values: &eval.values,
+                    line,
+                    inverse_size,
+                }),
+            }
         }
-        TinygradBackend::kernels_for("interpolating")
-            .interpolate_columns(&mut asked, worker_threads())
-            .unwrap_or_else(|why| panic!("interpolating: {why}"));
-        drop(asked);
+        // The device's columns on the thread that was called, and the
+        // CPU's on its own threads meanwhile.
+        let (by_the_cpus, on_the_device) = std::thread::scope(|scope| {
+            let (kernels, asked) = (&kernels, &mut asked);
+            let cpus = (!asked.is_empty())
+                .then(|| scope.spawn(move || kernels.interpolate_columns(asked, worker_threads())));
+            let on_the_device = if of_the_device.is_empty() {
+                Ok(Vec::new())
+            } else {
+                kernels.interpolate_on_device(&of_the_device)
+            };
+            let by_the_cpus = cpus.map_or(Ok(()), |cpus| {
+                cpus.join().expect("a kernel's thread panicked")
+            });
+            (by_the_cpus, on_the_device)
+        });
+        by_the_cpus.unwrap_or_else(|why| panic!("interpolating: {why}"));
+        let mut on_the_device = on_the_device
+            .unwrap_or_else(|why| panic!("interpolating: {why}"))
+            .into_iter();
+        drop((asked, of_the_device));
         columns
             .into_iter()
             .map(|(eval, made)| match made {
                 Some(made) => CircleCoefficients::new(made),
-                None => coefficients_from_simd(Simd::interpolate(
-                    evaluation_to_simd(eval),
-                    as_simd(twiddles),
+                None if eval.domain.log_size() < MIN_FFT_LOG_SIZE => coefficients_from_simd(
+                    Simd::interpolate(evaluation_to_simd(eval), twiddles_as_simd(twiddles)),
+                ),
+                None => CircleCoefficients::new(DeviceColumn::on_device(
+                    on_the_device.next().expect("a column for each asked for"),
                 )),
             })
             .collect()
@@ -990,15 +1210,25 @@ mod tinygrad {
     /// Each polynomial evaluated on its domain into its buffer: the proof
     /// library's `evaluate_into`, for many at once. One of fewer than 2^5
     /// coefficients is the SIMD backend's to do.
+    ///
+    /// A polynomial of a size the device evaluates is evaluated there, read
+    /// where it is, and its evaluations are left there: its buffer is not
+    /// written. The others are the CPU's kernels', at the same time.
     fn evaluate_with_kernels(
         mut asked: Vec<(
             &CircleCoefficients<TinygradBackend>,
             CircleDomain,
-            BaseColumn,
+            DeviceColumn,
         )>,
         twiddles: &TwiddleTree<TinygradBackend>,
     ) -> Vec<Evaluation<TinygradBackend>> {
+        let kernels = TinygradBackend::kernels_for("evaluating");
+        let on_device = |poly: &CircleCoefficients<TinygradBackend>| {
+            poly.log_size() >= MIN_FFT_LOG_SIZE
+                && kernels.device_transforms(Direction::Evaluate, poly.log_size())
+        };
         let mut columns: Vec<KernelEvaluation<'_>> = Vec::new();
+        let mut of_the_device: Vec<DeviceEvaluation<'_>> = Vec::new();
         for (poly, domain, buffer) in &mut asked {
             // What the SIMD backend asks of them.
             assert!(
@@ -1006,30 +1236,58 @@ mod tinygrad {
                 "Can only evaluate on larger domains"
             );
             assert_eq!(buffer.len(), domain.size());
-            if poly.log_size() >= MIN_FFT_LOG_SIZE {
+            if poly.log_size() < MIN_FFT_LOG_SIZE {
+                continue;
+            }
+            let line = domain_line_twiddles_from_tree(*domain, &twiddles.twiddles);
+            if on_device(poly) {
+                of_the_device.push(DeviceEvaluation {
+                    coefficients: &poly.coeffs,
+                    domain_log_size: domain.log_size(),
+                    line,
+                });
+            } else {
                 columns.push(KernelEvaluation {
-                    coefficients: words(&poly.coeffs),
-                    evaluations: words_mut(buffer),
-                    line: domain_line_twiddles_from_tree(*domain, &twiddles.twiddles),
+                    coefficients: poly.coeffs.words(),
+                    evaluations: buffer.words_mut(),
+                    line,
                 });
             }
         }
-        TinygradBackend::kernels_for("evaluating")
-            .evaluate_columns(&mut columns, worker_threads())
-            .unwrap_or_else(|why| panic!("evaluating: {why}"));
-        drop(columns);
+        let (by_the_cpus, on_the_device) = std::thread::scope(|scope| {
+            let (kernels, columns) = (&kernels, &mut columns);
+            let cpus = (!columns.is_empty())
+                .then(|| scope.spawn(move || kernels.evaluate_columns(columns, worker_threads())));
+            let on_the_device = if of_the_device.is_empty() {
+                Ok(Vec::new())
+            } else {
+                kernels.evaluate_on_device(&of_the_device, worker_threads())
+            };
+            let by_the_cpus = cpus.map_or(Ok(()), |cpus| {
+                cpus.join().expect("a kernel's thread panicked")
+            });
+            (by_the_cpus, on_the_device)
+        });
+        by_the_cpus.unwrap_or_else(|why| panic!("evaluating: {why}"));
+        let mut on_the_device = on_the_device
+            .unwrap_or_else(|why| panic!("evaluating: {why}"))
+            .into_iter();
+        drop((columns, of_the_device));
         asked
             .into_iter()
             .map(|(poly, domain, buffer)| {
-                if poly.log_size() >= MIN_FFT_LOG_SIZE {
-                    CircleEvaluation::new(domain, buffer)
-                } else {
+                if poly.log_size() < MIN_FFT_LOG_SIZE {
                     evaluation_from_simd(Simd::evaluate_into(
-                        as_simd(poly),
+                        &lend_coefficients(poly),
                         domain,
-                        as_simd(twiddles),
-                        buffer,
+                        twiddles_as_simd(twiddles),
+                        buffer.into_host(),
                     ))
+                } else if on_device(poly) {
+                    let made = on_the_device.next().expect("a column for each asked for");
+                    CircleEvaluation::new(domain, DeviceColumn::on_device(made))
+                } else {
+                    CircleEvaluation::new(domain, buffer)
                 }
             })
             .collect()
@@ -1045,7 +1303,9 @@ mod tinygrad {
         /// columns' first coset: `sum of (c value - b)`, as the proof
         /// library makes it. The line's coefficients are the proof
         /// library's own. A domain of fewer than 2^4 rows is the SIMD
-        /// backend's to do, which hands it on in turn.
+        /// backend's to do, which hands it on in turn. Where a device has
+        /// the kernels, each column is read where it is and the sums are
+        /// left on the device.
         fn accumulate_numerators(
             columns: &[&Evaluation<Self>],
             sample_batches: &[ColumnSampleBatch],
@@ -1059,12 +1319,9 @@ mod tinygrad {
                 // and reads none of it: it is given an empty one, whose
                 // entries are then moved over.
                 let mut made = Vec::new();
-                Simd::accumulate_numerators(
-                    slice_as_simd(columns),
-                    sample_batches,
-                    &mut made,
-                    log_blowup_factor,
-                );
+                let lent: Vec<_> = columns.iter().map(|one| lend_evaluation(one)).collect();
+                let lent: Vec<&Evaluation<Simd>> = lent.iter().map(|one| &**one).collect();
+                Simd::accumulate_numerators(&lent, sample_batches, &mut made, log_blowup_factor);
                 accumulated_numerators_vec.extend(made.into_iter().map(|acc| {
                     AccumulatedNumerators {
                         sample_point: acc.sample_point,
@@ -1076,28 +1333,42 @@ mod tinygrad {
             }
             let kernels = TinygradBackend::kernels_for("accumulating numerators");
             let constants = quotient_constants(sample_batches);
+            // On the device where it has the kernels: each column read
+            // where it is, and the sums left there.
+            let on_device = kernels.device_numerators(subdomain.size());
             for (batch, lines) in sample_batches.iter().zip(constants.line_coeffs) {
                 assert_eq!(batch.cols_vals_randpows.len(), lines.len());
-                let taken: Vec<&[u32]> = batch
+                let of_the_batch = batch
                     .cols_vals_randpows
                     .iter()
-                    .map(|sample| words(&columns[sample.column_index].values))
-                    .collect();
+                    .map(|sample| &columns[sample.column_index].values);
                 let by: Vec<_> = lines.iter().map(|(_, _, c)| coordinates(*c)).collect();
                 // Every column's `- b` at once: what the sum starts from.
                 let start = coordinates(-lines.iter().map(|(_, b, _)| b).sum::<SecureField>());
-                // SAFETY: the kernels write every row of it, or stop the
-                // process with what went wrong.
-                let mut sums = unsafe { unwritten_secure(subdomain.size()) };
-                kernels
-                    .accumulate_numerators(
-                        &taken,
-                        &by,
-                        start,
-                        four_mut(&mut sums),
-                        worker_threads(),
+                let sums = if on_device {
+                    let taken: Vec<&dyn Placed> =
+                        of_the_batch.map(|column| column as &dyn Placed).collect();
+                    left_on_device(
+                        kernels
+                            .accumulate_numerators_on_device(&taken, &by, start, subdomain.size())
+                            .unwrap_or_else(|why| panic!("accumulating numerators: {why}")),
                     )
-                    .unwrap_or_else(|why| panic!("accumulating numerators: {why}"));
+                } else {
+                    let taken: Vec<&[u32]> = of_the_batch.map(DeviceColumn::words).collect();
+                    // SAFETY: the kernels write every row of it, or stop the
+                    // process with what went wrong.
+                    let mut sums = unsafe { unwritten_secure(subdomain.size()) };
+                    kernels
+                        .accumulate_numerators(
+                            &taken,
+                            &by,
+                            start,
+                            four_mut(&mut sums),
+                            worker_threads(),
+                        )
+                        .unwrap_or_else(|why| panic!("accumulating numerators: {why}"));
+                    sums
+                };
                 accumulated_numerators_vec.push(AccumulatedNumerators {
                     sample_point: batch.point,
                     partial_numerators_acc: sums,
@@ -1111,7 +1382,9 @@ mod tinygrad {
         /// kernels; then each coordinate interpolated there and evaluated
         /// on the whole domain, by the FFT's kernels. The first coset's
         /// points are the SIMD backend's own. A first coset of fewer than
-        /// 2^5 rows is that backend's to do.
+        /// 2^5 rows is that backend's to do. Where a device has the
+        /// kernels, the numerators are read where they are, and the
+        /// quotient is made and left there.
         fn compute_quotients_and_combine(
             accs: Vec<AccumulatedNumerators<Self>>,
             lifting_log_size: u32,
@@ -1134,39 +1407,61 @@ mod tinygrad {
                     accs,
                     lifting_log_size,
                     log_blowup_factor,
-                    as_simd(twiddles),
+                    twiddles_as_simd(twiddles),
                 ));
             }
             let kernels = TinygradBackend::kernels_for("computing quotients");
             let rows = subdomain.size();
-            let (mut x, mut y) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
-            for point in CircleDomainBitRevIterator::new(subdomain) {
-                x.extend(point.x.to_array().map(|value| value.0));
-                y.extend(point.y.to_array().map(|value| value.0));
-            }
-            let terms: Vec<QuotientTerm<'_>> = accs
-                .iter()
-                .map(|acc| {
-                    // The point is `(px, py)`, each `real + imaginary u`.
-                    let (px, py) = (acc.sample_point.x, acc.sample_point.y);
-                    let rest = px.0 * py.1 - py.0 * px.1;
-                    let first = coordinates(acc.first_linear_term_acc);
-                    QuotientTerm {
+            // What a kernel takes of a sample point.
+            let constants_of = |acc: &AccumulatedNumerators<Self>| {
+                // The point is `(px, py)`, each `real + imaginary u`.
+                let (px, py) = (acc.sample_point.x, acc.sample_point.y);
+                let rest = px.0 * py.1 - py.0 * px.1;
+                let first = coordinates(acc.first_linear_term_acc);
+                [
+                    first[0], first[1], first[2], first[3], px.1 .0 .0, px.1 .1 .0, py.1 .0 .0,
+                    py.1 .1 .0, rest.0 .0, rest.1 .0,
+                ]
+            };
+            let quotients = if kernels.device_quotients(rows) {
+                // On the device: the numerators read where they are, and
+                // the domain's points, of which the first coset's are the
+                // first, kept there.
+                let points = domain_points(lifting_log_size, &kernels);
+                let terms: Vec<DeviceQuotientTerm<'_>> = accs
+                    .iter()
+                    .map(|acc| DeviceQuotientTerm {
+                        numerators: placed(&acc.partial_numerators_acc),
+                        constants: constants_of(acc),
+                    })
+                    .collect();
+                left_on_device(
+                    kernels
+                        .combine_quotients_on_device(&terms, &points.x, &points.y, rows)
+                        .unwrap_or_else(|why| panic!("computing quotients: {why}")),
+                )
+            } else {
+                let (mut x, mut y) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
+                for point in CircleDomainBitRevIterator::new(subdomain) {
+                    x.extend(point.x.to_array().map(|value| value.0));
+                    y.extend(point.y.to_array().map(|value| value.0));
+                }
+                let terms: Vec<QuotientTerm<'_>> = accs
+                    .iter()
+                    .map(|acc| QuotientTerm {
                         numerators: four(&acc.partial_numerators_acc),
-                        constants: [
-                            first[0], first[1], first[2], first[3], px.1 .0 .0, px.1 .1 .0,
-                            py.1 .0 .0, py.1 .1 .0, rest.0 .0, rest.1 .0,
-                        ],
-                    }
-                })
-                .collect();
-            // SAFETY: the kernels write every row of it, or stop the
-            // process with what went wrong.
-            let mut quotients = unsafe { unwritten_secure(rows) };
-            kernels
-                .combine_quotients(&terms, &x, &y, four_mut(&mut quotients), worker_threads())
-                .unwrap_or_else(|why| panic!("computing quotients: {why}"));
-            drop(terms);
+                        constants: constants_of(acc),
+                    })
+                    .collect();
+                // SAFETY: the kernels write every row of it, or stop the
+                // process with what went wrong.
+                let mut quotients = unsafe { unwritten_secure(rows) };
+                kernels
+                    .combine_quotients(&terms, &x, &y, four_mut(&mut quotients), worker_threads())
+                    .unwrap_or_else(|why| panic!("computing quotients: {why}"));
+                quotients
+            };
+            drop(accs);
 
             // In bit-reversed order the first coset is the domain's first
             // rows, and its twiddles the first of each layer's.
@@ -1199,7 +1494,9 @@ mod tinygrad {
     impl FriOps for TinygradBackend {
         /// A line of FRI folded `fold_step` times by the kernels, each time
         /// with the square of the challenge before. A line too short for
-        /// the SIMD backend's own vectors is that backend's to do.
+        /// the SIMD backend's own vectors is that backend's to do. A fold a
+        /// device has the kernel for is of the line where it is, and what
+        /// it folds into is left on the device.
         fn fold_line(
             eval: &LineEvaluation<Self>,
             alpha: SecureField,
@@ -1211,9 +1508,9 @@ mod tinygrad {
             let log_size = eval.len().ilog2();
             if log_size < MIN_SECURE_LOG_ROWS + fold_step {
                 return line_from_simd(Simd::fold_line(
-                    as_simd(eval),
+                    &lend_line(eval),
                     alpha,
-                    as_simd(twiddles),
+                    twiddles_as_simd(twiddles),
                     fold_step,
                 ));
             }
@@ -1224,19 +1521,30 @@ mod tinygrad {
             let mut folded: Option<SecureColumnByCoords<Self>> = None;
             for layer in line.iter().take(fold_step as usize) {
                 let from = folded.as_ref().unwrap_or(&eval.values);
-                // SAFETY: the kernels write every row of it, or stop the
-                // process with what went wrong.
-                let mut into = unsafe { unwritten_secure(from.len() / 2) };
-                kernels
-                    .fold(
-                        Fold::Line,
-                        four(from),
-                        layer,
-                        coordinates(challenge),
-                        four_mut(&mut into),
-                        worker_threads(),
+                let into = if kernels.device_folds(Fold::Line, from.len() / 2) {
+                    // On the device: the line read where it is, and the
+                    // one it folds into left there.
+                    left_on_device(
+                        kernels
+                            .fold_on_device(Fold::Line, placed(from), layer, coordinates(challenge))
+                            .unwrap_or_else(|why| panic!("folding a line: {why}")),
                     )
-                    .unwrap_or_else(|why| panic!("folding a line: {why}"));
+                } else {
+                    // SAFETY: the kernels write every row of it, or stop
+                    // the process with what went wrong.
+                    let mut into = unsafe { unwritten_secure(from.len() / 2) };
+                    kernels
+                        .fold(
+                            Fold::Line,
+                            four(from),
+                            layer,
+                            coordinates(challenge),
+                            four_mut(&mut into),
+                            worker_threads(),
+                        )
+                        .unwrap_or_else(|why| panic!("folding a line: {why}"));
+                    into
+                };
                 folded = Some(into);
                 challenge = challenge * challenge;
             }
@@ -1246,7 +1554,8 @@ mod tinygrad {
 
         /// A circle domain's evaluations folded into FRI's first line by
         /// the kernels. One too short for the SIMD backend's own vectors is
-        /// that backend's to do.
+        /// that backend's to do. On a device with the kernel for it, the
+        /// evaluations are read where they are and the line is left there.
         fn fold_circle_into_line(
             src: &SecureEvaluation<Self, BitReversedOrder>,
             alpha: SecureField,
@@ -1256,27 +1565,43 @@ mod tinygrad {
             let log_size = src.len().ilog2();
             if log_size <= MIN_SECURE_LOG_ROWS {
                 return line_from_simd(Simd::fold_circle_into_line(
-                    as_simd(src),
+                    &lend_secure_evaluation(src),
                     alpha,
-                    as_simd(twiddles),
+                    twiddles_as_simd(twiddles),
                 ));
             }
             let kernels = TinygradBackend::kernels_for("folding a circle into a line");
             let line_log_size = src.domain.log_size() - 1;
             let line = domain_line_twiddles_from_tree(src.domain, &twiddles.itwiddles);
-            // SAFETY: the kernels write every row of it, or stop the
-            // process with what went wrong.
-            let mut into = unsafe { unwritten_secure(1 << line_log_size) };
-            kernels
-                .fold(
-                    Fold::CircleIntoLine,
-                    four(&src.values),
-                    line[0],
-                    coordinates(alpha),
-                    four_mut(&mut into),
-                    worker_threads(),
+            let into = if kernels.device_folds(Fold::CircleIntoLine, 1 << line_log_size) {
+                // On the device: the evaluations read where they are, and
+                // the line left there.
+                left_on_device(
+                    kernels
+                        .fold_on_device(
+                            Fold::CircleIntoLine,
+                            placed(&src.values),
+                            line[0],
+                            coordinates(alpha),
+                        )
+                        .unwrap_or_else(|why| panic!("folding a circle into a line: {why}")),
                 )
-                .unwrap_or_else(|why| panic!("folding a circle into a line: {why}"));
+            } else {
+                // SAFETY: the kernels write every row of it, or stop the
+                // process with what went wrong.
+                let mut into = unsafe { unwritten_secure(1 << line_log_size) };
+                kernels
+                    .fold(
+                        Fold::CircleIntoLine,
+                        four(&src.values),
+                        line[0],
+                        coordinates(alpha),
+                        four_mut(&mut into),
+                        worker_threads(),
+                    )
+                    .unwrap_or_else(|why| panic!("folding a circle into a line: {why}"));
+                into
+            };
             LineEvaluation::new(LineDomain::new(Coset::half_odds(line_log_size)), into)
         }
 
@@ -1284,7 +1609,7 @@ mod tinygrad {
             eval: &SecureEvaluation<Self, BitReversedOrder>,
         ) -> (SecureEvaluation<Self, BitReversedOrder>, SecureField) {
             count(&calls::DECOMPOSE);
-            let (eval, lambda) = Simd::decompose(as_simd(eval));
+            let (eval, lambda) = Simd::decompose(&lend_secure_evaluation(eval));
             (secure_evaluation_from_simd(eval), lambda)
         }
     }
@@ -1292,7 +1617,9 @@ mod tinygrad {
     impl AccumulationOps for TinygradBackend {
         fn accumulate(column: &mut SecureColumnByCoords<Self>, other: &SecureColumnByCoords<Self>) {
             count(&calls::ACCUMULATE);
-            Simd::accumulate(as_simd_mut(column), as_simd(other));
+            with_simd_mut(column, |column| {
+                Simd::accumulate(column, &lend_secure(other))
+            });
         }
 
         fn generate_secure_powers(felt: SecureField, n_powers: usize) -> Vec<SecureField> {
@@ -1304,8 +1631,36 @@ mod tinygrad {
             cols: Vec<SecureColumnByCoords<Self>>,
         ) -> Option<SecureColumnByCoords<Self>> {
             count(&calls::LIFT_AND_ACCUMULATE);
-            Simd::lift_and_accumulate(cols.into_iter().map(secure_to_simd).collect())
-                .map(secure_from_simd)
+            let kernels = Self::kernels();
+            // A column of rows the device sums numerators over is added to
+            // there, where it is.
+            let on_device = |rows: usize| {
+                kernels
+                    .as_ref()
+                    .is_some_and(|kernels| kernels.device_numerators(rows))
+            };
+            if !cols.iter().any(|col| on_device(col.len())) {
+                return Simd::lift_and_accumulate(cols.into_iter().map(secure_to_simd).collect())
+                    .map(secure_from_simd);
+            }
+            // As the SIMD backend does it: each column added to the sum of
+            // those before it, which are smaller, lifted to its rows.
+            let mut cols = cols.into_iter();
+            let mut sum = cols.next()?;
+            assert!(!sum.is_empty(), "Columns should be non-empty");
+            for col in cols {
+                sum = match &kernels {
+                    Some(kernels) if on_device(col.len()) && sum.len() >= 2 => left_on_device(
+                        kernels
+                            .lift_and_accumulate_on_device(placed(&sum), placed(&col))
+                            .unwrap_or_else(|why| panic!("lifting and accumulating: {why}")),
+                    ),
+                    _ => Simd::lift_and_accumulate(vec![secure_to_simd(sum), secure_to_simd(col)])
+                        .map(secure_from_simd)
+                        .expect("the sum of two columns"),
+                };
+            }
+            Some(sum)
         }
     }
 
@@ -1322,17 +1677,24 @@ mod tinygrad {
             lifting_log_size: u32,
         ) -> Col<Self, Blake2sHash> {
             count(&calls::BUILD_LEAVES);
-            let columns: Vec<&[u32]> = columns.iter().map(|column| words(column)).collect();
-            Self::kernels_for("hashing leaves")
-                .blake2s_leaves(&columns, lifting_log_size, worker_threads())
-                .unwrap_or_else(|why| panic!("hashing leaves: {why}"))
+            // Each column where it is: one that is on the device is hashed
+            // there, with nothing sent.
+            let columns: Vec<&dyn Placed> = columns.iter().map(|column| *column as _).collect();
+            let (hashes, on_device) = Self::kernels_for("hashing leaves")
+                .blake2s_leaves_of(&columns, lifting_log_size, worker_threads())
+                .unwrap_or_else(|why| panic!("hashing leaves: {why}"));
+            HashColumn::new(hashes, on_device)
         }
 
         fn build_next_layer(prev_layer: &Col<Self, Blake2sHash>) -> Col<Self, Blake2sHash> {
             count(&calls::BUILD_NEXT_LAYER);
-            Self::kernels_for("hashing a layer")
-                .blake2s_next_layer(prev_layer, worker_threads())
-                .unwrap_or_else(|why| panic!("hashing a layer: {why}"))
+            // The layer below is read on the device if it was left there,
+            // by this call alone: nothing else is made from it.
+            let below = prev_layer.take_device();
+            let (hashes, on_device) = Self::kernels_for("hashing a layer")
+                .blake2s_next_layer_of(prev_layer.hashes(), below.as_ref(), worker_threads())
+                .unwrap_or_else(|why| panic!("hashing a layer: {why}"));
+            HashColumn::new(hashes, on_device)
         }
     }
 
@@ -1341,7 +1703,8 @@ mod tinygrad {
             values: &[&Col<Self, BaseField>; SECURE_EXTENSION_DEGREE],
         ) -> [Col<Self, BaseField>; SECURE_EXTENSION_DEGREE * PACKED_LEAF_SIZE] {
             count(&calls::PACK_LEAVES_INPUT);
-            <Simd as PackLeavesOps>::pack_leaves_input(values)
+            <Simd as PackLeavesOps>::pack_leaves_input(&values.map(DeviceColumn::host))
+                .map(DeviceColumn::from)
         }
     }
 
@@ -1409,6 +1772,104 @@ mod tinygrad {
     impl Backend for TinygradBackend {}
     impl BackendForChannel<Blake2sMerkleChannel> for TinygradBackend {}
 
+    /// The coefficient `c` and a count `k` such that an accumulator made
+    /// for `k` constraints and these, with `c`, gives these powers out
+    /// first: `powers` are `c^k`, `c^(k+1)` and so on.
+    ///
+    /// An accumulator keeps its powers to itself, and gives a table its
+    /// own. They are powers of one coefficient, one after another, which is
+    /// enough to find the two again.
+    fn coefficient_of(powers: &[SecureField]) -> (SecureField, usize) {
+        use num_traits::{One, Zero};
+
+        // More constraints than any proof of ours has before a table's.
+        const MOST: usize = 1 << 24;
+        let first = powers[0];
+        if first.is_zero() {
+            // A coefficient of zero, and a power of it that is not its
+            // first: every one is zero, as every power of zero after its
+            // first is.
+            return (SecureField::zero(), 1);
+        }
+        let Some(&second) = powers.get(1) else {
+            // One power alone is the second power of itself.
+            return (first, 1);
+        };
+        let coefficient = second / first;
+        let mut power = SecureField::one();
+        for before in 0..MOST {
+            if power == first {
+                return (coefficient, before);
+            }
+            power *= coefficient;
+        }
+        panic!("a table's powers of the random coefficient are not powers of one value");
+    }
+
+    /// A table's constraints by the constraint framework's own code for the
+    /// SIMD backend, added to this backend's accumulator.
+    ///
+    /// That code takes an accumulator of the SIMD backend's. It is handed a
+    /// new one, made so that the powers it gives out are those this
+    /// backend's gave for the table, and holding the column this backend's
+    /// holds for the table's domain, of `2^log_size` rows: the column is
+    /// moved there and back, and the framework's code adds to it in
+    /// between as it adds to its own. The table's columns it reads are
+    /// lent.
+    fn constraints_by_simd<E: FrameworkEval + Sync>(
+        component: &FrameworkComponent<E>,
+        trace: &Trace<'_, TinygradBackend>,
+        evaluation_accumulator: &mut DomainEvaluationAccumulator<TinygradBackend>,
+        log_size: u32,
+    ) {
+        let constraints = component.n_constraints();
+        let mode = evaluation_accumulator.evaluation_mode();
+        let largest = evaluation_accumulator.log_size();
+        let [ours] = evaluation_accumulator.columns([(log_size, constraints)]);
+        let (coefficient, before) = coefficient_of(&ours.random_coeff_powers);
+        // What the new accumulator will give out, held to what ours gave.
+        let theirs = Simd::generate_secure_powers(coefficient, before + constraints);
+        assert!(
+            theirs[before..] == ours.random_coeff_powers,
+            "the SIMD backend's accumulator would not give a table the powers of the random \
+             coefficient that the tinygrad backend's gave it"
+        );
+        let mut theirs = DomainEvaluationAccumulator::<Simd>::new(
+            coefficient,
+            largest,
+            before + constraints,
+            mode,
+        );
+        // The column for the table's domain changes places with the new
+        // accumulator's, which takes none of its powers for it.
+        let exchange = |theirs: &mut DomainEvaluationAccumulator<Simd>,
+                        ours: &mut SecureColumnByCoords<TinygradBackend>| {
+            let [held] = theirs.columns([(log_size, 0)]);
+            for (ours, theirs) in ours.columns.iter_mut().zip(&mut held.col.columns) {
+                std::mem::swap(ours.host_mut(), theirs);
+            }
+        };
+        exchange(&mut theirs, ours.col);
+        let lent: Vec<Vec<Lent<'_, Poly<Simd>>>> = trace
+            .polys
+            .iter()
+            .map(|tree| tree.iter().map(|poly| lend_poly(poly)).collect())
+            .collect();
+        let lent = Trace {
+            polys: TreeVec(
+                lent.iter()
+                    .map(|tree| tree.iter().map(|poly| &**poly).collect())
+                    .collect(),
+            ),
+        };
+        <FrameworkComponent<E> as ComponentProver<Simd>>::evaluate_constraint_quotients_on_domain(
+            component,
+            &lent,
+            &mut theirs,
+        );
+        exchange(&mut theirs, ours.col);
+    }
+
     impl<E: FrameworkEval + Sync> ComponentProver<TinygradBackend> for Table<'_, E> {
         /// The table's constraints at every row of its evaluation domain,
         /// each times its power of the random coefficient, over the
@@ -1471,12 +1932,12 @@ mod tinygrad {
             CONSTRAINT_TABLES.set((by + u64::from(by_kernels), left + u64::from(!by_kernels)));
             if !by_kernels {
                 count(&calls::CONSTRAINTS_BY_SIMD);
-                return <FrameworkComponent<E> as ComponentProver<Simd>>::
-                    evaluate_constraint_quotients_on_domain(
-                        component,
-                        as_simd(trace),
-                        as_simd_mut(evaluation_accumulator),
-                    );
+                return constraints_by_simd(
+                    component,
+                    trace,
+                    evaluation_accumulator,
+                    domain.log_size(),
+                );
             }
 
             // The table's columns of each tree.
@@ -1496,13 +1957,13 @@ mod tinygrad {
                         .map_cols(|poly| poly.get_evaluation_on_domain(domain, &twiddles))
                 }
             };
-            let column = |mask: &Mask| -> &[u32] {
+            let column = |mask: &Mask| -> &DeviceColumn {
                 match mode {
                     EvaluationMode::SubDomain { .. } => {
-                        words(&polys[mask.interaction][mask.column].evals.values)
+                        &polys[mask.interaction][mask.column].evals.values
                     }
                     EvaluationMode::ExtendToEvalDomain => {
-                        words(&extended[mask.interaction][mask.column].values)
+                        &extended[mask.interaction][mask.column].values
                     }
                 }
             };
@@ -1519,6 +1980,61 @@ mod tinygrad {
                 evaluation_accumulator.columns([(domain.log_size(), component.n_constraints())]);
             accumulated.random_coeff_powers.reverse();
 
+            // A constraint's coefficient on each coset: its power of the
+            // random coefficient over the vanishing polynomial there.
+            let coefficients = |power: SecureField| -> Vec<[u32; SECURE_EXTENSION_DEGREE]> {
+                let on_each = inverses.iter();
+                on_each
+                    .map(|&inverse| coordinates(power * inverse))
+                    .collect()
+            };
+            // On the device, where it has a kernel for each constraint and
+            // for each neighbouring row they read: the columns are read
+            // where they are, and the accumulator's are left there.
+            let on_device = kernels.device_constraints(
+                recorded.iter().map(|one| {
+                    (
+                        one.hash.as_str(),
+                        one.values.len(),
+                        one.base.len(),
+                        one.secure.len(),
+                    )
+                }),
+                recorded
+                    .iter()
+                    .flat_map(|one| one.values.iter().map(|mask| mask.offset)),
+                table_log_size,
+                domain.log_size(),
+            );
+            if on_device {
+                let constraints: Vec<DeviceConstraint<'_>> = recorded
+                    .iter()
+                    .zip(&accumulated.random_coeff_powers)
+                    .map(|(one, &power)| DeviceConstraint {
+                        structure: &one.hash,
+                        values: one
+                            .values
+                            .iter()
+                            .map(|mask| DeviceConstraintValue {
+                                column: column(mask),
+                                offset: mask.offset,
+                            })
+                            .collect(),
+                        base: &one.base,
+                        secure: one.secure.as_flattened(),
+                        coefficients: coefficients(power),
+                    })
+                    .collect();
+                let made = kernels
+                    .accumulate_constraints_on_device(
+                        &constraints,
+                        table_log_size,
+                        placed(accumulated.col),
+                    )
+                    .unwrap_or_else(|why| panic!("evaluating constraints: {why}"));
+                *accumulated.col = left_on_device(made);
+                return;
+            }
             let constraints: Vec<Constraint<'_>> = recorded
                 .iter()
                 .zip(&accumulated.random_coeff_powers)
@@ -1528,16 +2044,13 @@ mod tinygrad {
                         .values
                         .iter()
                         .map(|mask| ConstraintValue {
-                            column: column(mask),
+                            column: column(mask).words(),
                             offset: mask.offset,
                         })
                         .collect(),
                     base: &one.base,
                     secure: one.secure.as_flattened(),
-                    coefficients: inverses
-                        .iter()
-                        .map(|&inverse| coordinates(power * inverse))
-                        .collect(),
+                    coefficients: coefficients(power),
                 })
                 .collect();
             kernels
@@ -1553,6 +2066,10 @@ mod tinygrad {
 
     impl ProverBackend for TinygradBackend {
         const NAME: &'static str = "tinygrad";
+
+        fn column(values: BaseColumn) -> DeviceColumn {
+            values.into()
+        }
 
         fn component_prover<'a, E: FrameworkEval + Sync>(
             table: Table<'a, E>,
@@ -1571,9 +2088,10 @@ mod tinygrad {
             entries: &[Entry],
             relation: &Bus,
             threads: usize,
-        ) -> (ColumnVec<SimdEvaluation>, SecureField) {
+        ) -> (ColumnVec<Evaluation<Self>>, SecureField) {
             if log_size < MIN_SECURE_LOG_ROWS || entries.is_empty() {
-                return logup_in_pairs(log_size, entries, relation);
+                let (columns, sum) = logup_in_pairs(log_size, entries, relation);
+                return (columns.into_iter().map(evaluation_from_simd).collect(), sum);
             }
             let kernels = TinygradBackend::kernels_for("making the lookup columns");
             let (powers, z) = relation.elements();
@@ -1586,36 +2104,52 @@ mod tinygrad {
                 LookupEntry {
                     multiplicity: match &entry.num {
                         Num::One => Multiplicity::One,
-                        Num::Col(of) => Multiplicity::Column(words(of)),
-                        Num::NegCol(of) => Multiplicity::Negated(words(of)),
+                        Num::Col(of) => Multiplicity::Column(words_of(of)),
+                        Num::NegCol(of) => Multiplicity::Negated(words_of(of)),
                     },
                     values: entry
                         .values
                         .iter()
                         .map(|value| match value {
                             Val::Const(value) => LookupValue::Constant(value.0),
-                            Val::Col(of) => LookupValue::Column(words(of)),
+                            Val::Col(of) => LookupValue::Column(words_of(of)),
                         })
                         .collect(),
                 }
             }
+            let pairs: Vec<Vec<LookupEntry<'_>>> = entries
+                .chunks(2)
+                .map(|pair| pair.iter().map(given).collect())
+                .collect();
             let mut columns: Vec<SecureColumnByCoords<Self>> = Vec::new();
-            for pair in entries.chunks(2) {
-                let pair: Vec<LookupEntry<'_>> = pair.iter().map(given).collect();
-                // SAFETY: the kernels write every row of it, or stop the
-                // process with what went wrong.
-                let mut column = unsafe { unwritten_secure(1 << log_size) };
-                kernels
-                    .lookup_fractions(
-                        &pair,
-                        &elements,
-                        columns.last().map(four),
-                        four_mut(&mut column),
-                        threads,
-                    )
+            if kernels.device_fractions(1 << log_size) {
+                // On the device: every column of the table in one call, the
+                // entries' columns sent once, and the fractions left there
+                // for the commitment that follows.
+                let pairs: Vec<&[LookupEntry<'_>]> = pairs.iter().map(Vec::as_slice).collect();
+                let made = kernels
+                    .lookup_columns_on_device(&pairs, &elements, 1 << log_size)
                     .unwrap_or_else(|why| panic!("making the lookup columns: {why}"));
-                columns.push(column);
+                columns.extend(made.into_iter().map(left_on_device));
+            } else {
+                for pair in &pairs {
+                    // SAFETY: the kernels write every row of it, or stop
+                    // the process with what went wrong.
+                    let mut column = unsafe { unwritten_secure(1 << log_size) };
+                    kernels
+                        .lookup_fractions(
+                            pair,
+                            &elements,
+                            columns.last().map(four),
+                            four_mut(&mut column),
+                            threads,
+                        )
+                        .unwrap_or_else(|why| panic!("making the lookup columns: {why}"));
+                    columns.push(column);
+                }
             }
+            // The last column is summed, and made its own running sum, by
+            // the CPU's kernels: one made on the device is fetched for it.
             let last = columns.last_mut().expect("a column for the entries");
             let sums = kernels
                 .sum_rows(four(last))
@@ -1637,73 +2171,128 @@ mod tinygrad {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
+        use stwo::core::channel::Channel;
+        use stwo_constraint_framework::{
+            EvalAtRow, RelationEntry, TraceLocationAllocator, ORIGINAL_TRACE_IDX,
+        };
 
-        /// A table's constraints accumulated on the backend `B`, from
-        /// columns that are random polynomials: the composition polynomial's
-        /// coefficients, as words.
+        use super::*;
+        use crate::symbols::tests::EveryOperation;
+
+        /// A table whose constraints no pack has kernels for, of a size and
+        /// a number of constraints that are its own: `more` of them and the
+        /// lookup argument's one. It reads a neighbouring row.
+        struct Unknown {
+            log_size: u32,
+            more: usize,
+            relation: Bus,
+        }
+
+        impl FrameworkEval for Unknown {
+            fn log_size(&self) -> u32 {
+                self.log_size
+            }
+
+            fn max_constraint_log_degree_bound(&self) -> u32 {
+                self.log_size + 1
+            }
+
+            fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
+                let [a, a_next] = eval.next_interaction_mask(ORIGINAL_TRACE_IDX, [0, 1]);
+                let b = eval.next_trace_mask();
+                for k in 0..self.more {
+                    let by = E::F::from(BaseField::from(40_961 + 2 * k as u32));
+                    eval.add_constraint(a.clone() * b.clone() - a_next.clone() * by + b.clone());
+                }
+                eval.add_to_relation(RelationEntry::new(&self.relation, E::EF::from(b), &[a]));
+                eval.finalize_logup();
+                eval
+            }
+        }
+
+        /// The tables' constraints accumulated on the backend `B`, one
+        /// table after another into one accumulator, from columns that are
+        /// random polynomials: the composition polynomial's coefficients,
+        /// as words.
         fn accumulated<B: ProverBackend>(
-            component: &FrameworkComponent<crate::symbols::tests::EveryOperation>,
-            claimed_sum: SecureField,
+            tables: &[Box<dyn ComponentProver<B> + '_>],
             mode: EvaluationMode,
             seed: u32,
-        ) -> [Vec<u32>; SECURE_EXTENSION_DEGREE]
-        where
-            for<'a> Table<'a, crate::symbols::tests::EveryOperation>: ComponentProver<B>,
-        {
-            use stwo::core::channel::Channel;
-
-            let table_log_size = component.log_size();
-            let bound = Component::max_constraint_log_degree_bound(component);
-            // The domain the columns are committed on: the constraints'
-            // own, or one a few times larger that it is the first coset of.
-            let committed = match mode {
-                EvaluationMode::SubDomain { log_expansion } => bound + log_expansion,
-                EvaluationMode::ExtendToEvalDomain => bound,
+        ) -> [Vec<u32>; SECURE_EXTENSION_DEGREE] {
+            // The domain a table's columns are committed on: the
+            // constraints' own, or one a few times larger that it is the
+            // first coset of.
+            let committed = |table: &dyn ComponentProver<B>| match mode {
+                EvaluationMode::SubDomain { log_expansion } => {
+                    table.max_constraint_log_degree_bound() + log_expansion
+                }
+                EvaluationMode::ExtendToEvalDomain => table.max_constraint_log_degree_bound(),
             };
-            let twiddles = B::precompute_twiddles(CanonicCoset::new(committed).half_coset());
+            let bound = tables
+                .iter()
+                .map(|table| table.max_constraint_log_degree_bound())
+                .max()
+                .unwrap();
+            let largest = tables
+                .iter()
+                .map(|table| committed(&**table))
+                .max()
+                .unwrap();
+            let twiddles = B::precompute_twiddles(CanonicCoset::new(largest).half_coset());
             let channel = &mut Blake2sChannel::default();
             channel.mix_u32s(&[seed]);
-            let mut column = || {
-                let coefficients: Vec<BaseField> = (0..1 << table_log_size)
+            let mut column = |log_size: u32, committed: u32| {
+                let coefficients: Vec<BaseField> = (0..1 << log_size)
                     .map(|_| channel.draw_secure_felt().to_m31_array()[0])
                     .collect();
                 let coefficients =
-                    CircleCoefficients::<B>::new(BaseColumn::from_cpu(&coefficients));
+                    CircleCoefficients::<B>::new(B::column(BaseColumn::from_cpu(&coefficients)));
                 let domain = CanonicCoset::new(committed).circle_domain();
                 let evaluations = B::evaluate(&coefficients, domain, &twiddles);
                 Poly::new(Some(coefficients), evaluations)
             };
-            let polys: Vec<Vec<Poly<B>>> = component
-                .trace_log_degree_bounds()
-                .iter()
-                .map(|tree| tree.iter().map(|_| column()).collect())
-                .collect();
+            // Each tree's columns: the tables' own, one table after
+            // another, which is where the tables were told theirs are.
+            let mut polys: Vec<Vec<Poly<B>>> = Vec::new();
+            for table in tables {
+                let on = committed(&**table);
+                for (tree, sizes) in table.trace_log_degree_bounds().iter().enumerate() {
+                    if polys.len() <= tree {
+                        polys.resize_with(tree + 1, Vec::new);
+                    }
+                    for &log_size in sizes {
+                        let made = column(log_size, on);
+                        polys[tree].push(made);
+                    }
+                }
+            }
             let trace = Trace {
                 polys: TreeVec(polys.iter().map(|tree| tree.iter().collect()).collect()),
             };
             let coefficient = channel.draw_secure_felt();
-            let mut accumulator = DomainEvaluationAccumulator::<B>::new(
-                coefficient,
-                bound,
-                component.n_constraints(),
-                mode,
-            );
-            Table {
-                component,
-                claimed_sum,
+            let constraints = tables.iter().map(|table| table.n_constraints()).sum();
+            let mut accumulator =
+                DomainEvaluationAccumulator::<B>::new(coefficient, bound, constraints, mode);
+            for table in tables {
+                table.evaluate_constraint_quotients_on_domain(&trace, &mut accumulator);
             }
-            .evaluate_constraint_quotients_on_domain(&trace, &mut accumulator);
             let composition = accumulator.finalize(&twiddles);
             composition.0.map(|coordinate| {
                 coordinate
                     .coeffs
-                    .as_slice()
+                    .to_cpu()
                     .iter()
                     .map(|value| value.0)
                     .collect()
             })
         }
+
+        const MODES: [EvaluationMode; 4] = [
+            EvaluationMode::SubDomain { log_expansion: 0 },
+            EvaluationMode::SubDomain { log_expansion: 1 },
+            EvaluationMode::SubDomain { log_expansion: 2 },
+            EvaluationMode::ExtendToEvalDomain,
+        ];
 
         #[test]
         fn a_tables_constraints_are_the_simd_backends_on_every_domain() {
@@ -1715,20 +2304,9 @@ mod tinygrad {
             // large, and on a domain its columns are first evaluated on. It
             // uses every operation, reads a neighbouring row and a
             // preprocessed column, and ends its lookup argument each way.
-            use stwo::core::channel::Channel;
-            use stwo_constraint_framework::TraceLocationAllocator;
-
-            use crate::symbols::tests::EveryOperation;
-
             TinygradBackend::use_test_kernels();
             let channel = &mut Blake2sChannel::default();
-            let modes = [
-                EvaluationMode::SubDomain { log_expansion: 0 },
-                EvaluationMode::SubDomain { log_expansion: 1 },
-                EvaluationMode::SubDomain { log_expansion: 2 },
-                EvaluationMode::ExtendToEvalDomain,
-            ];
-            for (seed, mode) in modes.into_iter().enumerate() {
+            for (seed, mode) in MODES.into_iter().enumerate() {
                 let table = EveryOperation {
                     relation: crate::air::Bus::draw(channel),
                     ending: seed as u8 % 3,
@@ -1739,15 +2317,313 @@ mod tinygrad {
                     table,
                     claimed_sum,
                 );
-                let want = accumulated::<Simd>(&component, claimed_sum, mode, seed as u32);
+                let table = || Table {
+                    component: &component,
+                    claimed_sum,
+                };
+                let want = accumulated(&[Simd::component_prover(table())], mode, seed as u32);
                 let before = TinygradBackend::constraint_tables();
-                let made =
-                    accumulated::<TinygradBackend>(&component, claimed_sum, mode, seed as u32);
+                let made = accumulated(
+                    &[TinygradBackend::component_prover(table())],
+                    mode,
+                    seed as u32,
+                );
                 let after = TinygradBackend::constraint_tables();
                 assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0), "{mode:?}");
                 assert!(made == want, "{mode:?}");
                 assert!(made.iter().flatten().any(|&word| word != 0));
             }
+        }
+
+        #[test]
+        fn tables_left_to_the_simd_backend_are_added_as_that_backend_adds_them() {
+            // Tables with no kernels among one that has them, in one
+            // accumulator. Each is handed the powers of the random
+            // coefficient after those of the tables before it, and the
+            // column of its domain as the tables before left it: the first
+            // and the last share theirs with the table the kernels do.
+            // One is too small for the SIMD backend's vectors, and one has
+            // one constraint alone.
+            TinygradBackend::use_test_kernels();
+            let channel = &mut Blake2sChannel::default();
+            for (seed, mode) in MODES.into_iter().enumerate() {
+                let allocator = &mut TraceLocationAllocator::default();
+                fn unknown(
+                    allocator: &mut TraceLocationAllocator,
+                    channel: &mut Blake2sChannel,
+                    log_size: u32,
+                    more: usize,
+                ) -> (FrameworkComponent<Unknown>, SecureField) {
+                    let table = Unknown {
+                        log_size,
+                        more,
+                        relation: crate::air::Bus::draw(channel),
+                    };
+                    let claimed_sum = channel.draw_secure_felt();
+                    (
+                        FrameworkComponent::new(allocator, table, claimed_sum),
+                        claimed_sum,
+                    )
+                }
+                // In the order they are evaluated in, which is the order
+                // their columns are laid out in.
+                let first = unknown(allocator, channel, 7, 3);
+                let known = {
+                    let table = EveryOperation {
+                        relation: crate::air::Bus::draw(channel),
+                        ending: seed as u8 % 3,
+                    };
+                    let claimed_sum = channel.draw_secure_felt();
+                    (
+                        FrameworkComponent::new(allocator, table, claimed_sum),
+                        claimed_sum,
+                    )
+                };
+                let small = unknown(allocator, channel, 3, 2);
+                let one = unknown(allocator, channel, 5, 0);
+                let last = unknown(allocator, channel, 7, 1);
+                assert_eq!(one.0.n_constraints(), 1);
+                fn tables<'a, B: ProverBackend>(
+                    unknown: [&'a (FrameworkComponent<Unknown>, SecureField); 4],
+                    known: &'a (FrameworkComponent<EveryOperation>, SecureField),
+                ) -> Vec<Box<dyn ComponentProver<B> + 'a>> {
+                    let [first, small, one, last] = unknown.map(|(component, claimed_sum)| {
+                        B::component_prover(Table {
+                            component,
+                            claimed_sum: *claimed_sum,
+                        })
+                    });
+                    let known = B::component_prover(Table {
+                        component: &known.0,
+                        claimed_sum: known.1,
+                    });
+                    vec![first, known, small, one, last]
+                }
+                let unknowns = [&first, &small, &one, &last];
+                let want = accumulated(&tables::<Simd>(unknowns, &known), mode, 50 + seed as u32);
+                let before = TinygradBackend::constraint_tables();
+                let made = accumulated(
+                    &tables::<TinygradBackend>(unknowns, &known),
+                    mode,
+                    50 + seed as u32,
+                );
+                let after = TinygradBackend::constraint_tables();
+                assert_eq!((after.0 - before.0, after.1 - before.1), (1, 4), "{mode:?}");
+                assert!(made == want, "{mode:?}");
+                assert!(made.iter().flatten().any(|&word| word != 0));
+            }
+        }
+
+        #[test]
+        fn a_tables_powers_give_their_coefficient_and_how_many_came_before() {
+            // Whatever the coefficient and however many powers came before
+            // a table's, an accumulator made from what is found gives the
+            // table the powers it was given.
+            use num_traits::{One, Zero};
+
+            let channel = &mut Blake2sChannel::default();
+            let drawn = channel.draw_secure_felt();
+            let coefficients = [
+                drawn,
+                SecureField::zero(),
+                SecureField::one(),
+                -SecureField::one(),
+                SecureField::from(BaseField::from(2)),
+            ];
+            for coefficient in coefficients {
+                for before in [0usize, 1, 2, 15, 16, 17, 100] {
+                    for constraints in [1usize, 2, 3, 16, 33] {
+                        let all = Simd::generate_secure_powers(coefficient, before + constraints);
+                        let given = &all[before..];
+                        let (found, skipped) = coefficient_of(given);
+                        let made = Simd::generate_secure_powers(found, skipped + constraints);
+                        assert!(
+                            made[skipped..] == *given,
+                            "{coefficient:?}, {constraints} powers after {before}"
+                        );
+                    }
+                }
+            }
+            // The usual case is found as it is: the coefficient, and the
+            // number before.
+            let all = Simd::generate_secure_powers(drawn, 60);
+            assert_eq!(coefficient_of(&all[37..]), (drawn, 37));
+            assert_eq!(coefficient_of(&all[..5]), (drawn, 0));
+        }
+
+        /// A domain's points are the proof library's own, in the order a
+        /// column's values are in, and the first of them are the points of
+        /// the domain's first coset: what a point's weights and FRI's
+        /// quotient are made from on a device.
+        #[test]
+        fn a_domains_points_are_the_proof_librarys_and_its_first_cosets_come_first() {
+            use stwo::core::utils::bit_reverse_index;
+
+            TinygradBackend::use_test_kernels();
+            let kernels = TinygradBackend::kernels().unwrap();
+            let below_p = |value: BaseField| value.0 % ((1 << 31) - 1);
+            for log_size in [4u32, 5, 9, 14, 17] {
+                let points = domain_points(log_size, &kernels);
+                let domain = CanonicCoset::new(log_size).circle_domain();
+                let (x, y) = (points.x.to_cpu(), points.y.to_cpu());
+                assert_eq!((x.len(), y.len()), (domain.size(), domain.size()));
+                for index in 0..domain.size() {
+                    let at = domain.at(bit_reverse_index(index, log_size));
+                    assert_eq!(
+                        (below_p(x[index]), below_p(y[index])),
+                        (at.x.0, at.y.0),
+                        "2^{log_size}, point {index}"
+                    );
+                }
+                for log_blowup in 1..=2 {
+                    if log_size < log_blowup + 4 {
+                        continue;
+                    }
+                    let (subdomain, _) = domain.split(log_blowup);
+                    let walk = CircleDomainBitRevIterator::new(subdomain);
+                    for (vector, point) in walk.enumerate() {
+                        let (xs, ys) = (point.x.to_array(), point.y.to_array());
+                        for lane in 0..16 {
+                            let index = 16 * vector + lane;
+                            assert_eq!(
+                                (below_p(x[index]), below_p(y[index])),
+                                (below_p(xs[lane]), below_p(ys[lane])),
+                                "2^{log_size}, blowup 2^{log_blowup}, point {index}"
+                            );
+                        }
+                    }
+                }
+                // Asked for again while they are held, they are the same
+                // ones: made once.
+                assert!(Arc::ptr_eq(&points, &domain_points(log_size, &kernels)));
+            }
+        }
+
+        #[test]
+        fn a_column_handed_over_to_be_written_is_put_back() {
+            let values = |from: u32| -> SecureColumnByCoords<TinygradBackend> {
+                SecureColumnByCoords {
+                    columns: std::array::from_fn(|c| {
+                        (0..48u32)
+                            .map(|i| BaseField::from_u32_unchecked(from + 100 * c as u32 + i))
+                            .collect()
+                    }),
+                }
+            };
+            let read = |column: &SecureColumnByCoords<TinygradBackend>| {
+                column.columns.each_ref().map(|one| one.to_cpu())
+            };
+            let mut column = values(1);
+            let places = column
+                .columns
+                .each_ref()
+                .map(|one| one.host().data.as_ptr());
+            let seen = with_simd_mut(&mut column, |theirs| {
+                // What is handed over is the columns themselves.
+                assert_eq!(
+                    theirs.columns.each_ref().map(|one| one.data.as_ptr()),
+                    places
+                );
+                theirs.set(5, SecureField::from_u32_unchecked(9, 8, 7, 6));
+                theirs.at(4)
+            });
+            assert_eq!(seen, values(1).at(4));
+            assert_eq!(
+                column
+                    .columns
+                    .each_ref()
+                    .map(|one| one.host().data.as_ptr()),
+                places
+            );
+            let mut want = values(1);
+            want.set(5, SecureField::from_u32_unchecked(9, 8, 7, 6));
+            assert_eq!(read(&column), read(&want));
+
+            // And when what it was handed to does not return.
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_simd_mut(&mut column, |theirs| {
+                    theirs.set(6, SecureField::from_u32_unchecked(1, 2, 3, 4));
+                    panic!("stopped on purpose");
+                })
+            }));
+            assert!(stopped.is_err());
+            want.set(6, SecureField::from_u32_unchecked(1, 2, 3, 4));
+            assert_eq!(column.len(), 48);
+            assert_eq!(read(&column), read(&want));
+        }
+
+        #[test]
+        fn what_is_lent_to_the_simd_backend_is_the_backends_own_memory() {
+            let column = |from: u32, len: u32| -> DeviceColumn {
+                (0..len)
+                    .map(|i| BaseField::from_u32_unchecked(from + i))
+                    .collect()
+            };
+            let domain = CanonicCoset::new(6).circle_domain();
+            let eval = Evaluation::<TinygradBackend>::new(domain, column(3, 64));
+            let poly = CircleCoefficients::<TinygradBackend>::new(column(500, 32));
+            let secure = SecureColumnByCoords::<TinygradBackend> {
+                columns: std::array::from_fn(|c| column(1000 * c as u32, 64)),
+            };
+            let secure_eval =
+                SecureEvaluation::<TinygradBackend, BitReversedOrder>::new(domain, secure.clone());
+            let line_domain = LineDomain::new(Coset::half_odds(6));
+            let line = LineEvaluation::<TinygradBackend>::new(line_domain, secure.clone());
+            let kept = Poly::<TinygradBackend>::new(
+                Some(CircleCoefficients::new(column(70, 32))),
+                Evaluation::<TinygradBackend>::new(domain, column(9, 64)),
+            );
+            let dropped = Poly::<TinygradBackend>::new(None, eval.clone());
+            {
+                let lent = lend_evaluation(&eval);
+                assert_eq!(lent.domain, eval.domain);
+                assert_eq!(lent.values.data.as_ptr(), eval.values.host().data.as_ptr());
+                assert_eq!(lent.values.len(), 64);
+
+                let lent = lend_coefficients(&poly);
+                assert_eq!(lent.log_size(), 5);
+                assert_eq!(lent.coeffs.data.as_ptr(), poly.coeffs.host().data.as_ptr());
+
+                let same =
+                    |theirs: &SecureColumnByCoords<Simd>,
+                     ours: &SecureColumnByCoords<TinygradBackend>| {
+                        for (theirs, ours) in theirs.columns.iter().zip(&ours.columns) {
+                            assert_eq!(theirs.data.as_ptr(), ours.host().data.as_ptr());
+                            assert_eq!(theirs.len(), ours.len());
+                        }
+                    };
+                same(&lend_secure(&secure), &secure);
+                let lent = lend_secure_evaluation(&secure_eval);
+                assert_eq!(lent.domain, domain);
+                same(&lent.values, &secure_eval.values);
+                let lent = lend_line(&line);
+                assert_eq!(lent.domain().coset(), line_domain.coset());
+                same(&lent.values, &line.values);
+
+                let lent = lend_poly(&kept);
+                let coefficients = lent.coeffs.as_ref().unwrap();
+                let ours = kept.coeffs.as_ref().unwrap();
+                assert_eq!(
+                    coefficients.coeffs.data.as_ptr(),
+                    ours.coeffs.host().data.as_ptr()
+                );
+                assert_eq!(
+                    lent.evals.values.data.as_ptr(),
+                    kept.evals.values.host().data.as_ptr()
+                );
+                assert_eq!(lent.evals.domain, domain);
+                let lent = lend_poly(&dropped);
+                assert!(lent.coeffs.is_none());
+                assert_eq!(
+                    lent.evals.values.data.as_ptr(),
+                    dropped.evals.values.host().data.as_ptr()
+                );
+            }
+            // What was lent is whole, and its owner's to free.
+            assert_eq!(eval.values.at(63).0, 66);
+            assert_eq!(poly.coeffs.at(31).0, 531);
+            assert_eq!(secure.columns[3].at(1).0, 3001);
+            assert_eq!(kept.evals.values.at(0).0, 9);
         }
 
         #[test]

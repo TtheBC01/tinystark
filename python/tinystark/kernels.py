@@ -56,10 +56,16 @@ the device's name. So far the one other device is a CUDA card:
 
 The programs are the same ones. A card's kernel is for many more rows than
 the CPU's: a launch and the moving of its values cost tens of microseconds
-whatever they carry. The prover keeps columns in its own memory and sends a
-card what a kernel reads, so a card's pack has by default only what is
-quicker that way, which is the FFT of large columns. Asked to, it has every
-operation but the sums, which is for tests and for measuring a card.
+whatever they carry. The prover leaves on a card the columns a card made,
+and a card's pack has by default what reads a column where it lies there:
+the FFT of large columns, the hashing of a tree, a column at a point, FRI's
+quotients and folds, the lookup argument's fractions and a model's
+constraints (``docs/DEVICE_COLUMNS.md``). A few kernels are a card's alone,
+and read what the CPU's kernels are handed a block at a time:
+``blake2s_compress_pairs``, ``lift``, ``barycentric_weights``,
+``inner_product_parts``, ``neighbour`` and ``pick``. Asked to, a card's pack
+has the same for columns of any size, which is for tests and for measuring
+a card. The lookup argument's sums are the CPU's kernels' either way.
 
     python -m tinystark kernels <pack dir> [--constraints <file>]
         [--device CUDA [--arch sm_86] [--min-log-rows N] [--max-log-size N]]
@@ -108,6 +114,12 @@ CONSTRAINT = "constraint"
 LOOKUP_FRACTIONS = "lookup_fractions"
 SUM_ROWS = "sum_rows"
 PREFIX_SUM = "prefix_sum"
+BARYCENTRIC_WEIGHTS = "barycentric_weights"
+INNER_PRODUCT_PARTS = "inner_product_parts"
+NEIGHBOUR = "neighbour"
+PICK = "pick"
+BLAKE2S_COMPRESS_PAIRS = "blake2s_compress_pairs"
+LIFT = "lift"
 BLAKE2S_COMPRESS = "blake2s_compress"
 
 # The format of a file of constraints' structures, which the prover writes
@@ -174,11 +186,13 @@ BLAKE2S_LOG_ROWS = (0, 3, 10)
 DEVICE_LOG_ROWS = (4, 8, 12, 16, 20)
 
 # The smallest column a pack for a device has the FFT's layers for, as a
-# power of two, unless it is asked for another. With columns in the prover's
-# own memory, which is where they are, a column of fewer values is through
-# the CPU's kernels before a device has been sent it and has sent it back:
-# measured on one machine, 16 threads against an RTX 3080.
-DEVICE_MIN_FFT_LOG_SIZE = 20
+# power of two, unless it is asked for another. A column the device
+# transforms is left there, and is hashed there with nothing sent. Measured
+# on one machine, 16 threads against an RTX 3080: a commitment to columns of
+# 2^16 values takes the device what it takes the proof library's own code,
+# and from 2^17 the device is two to three and a half times quicker. Below
+# 2^16 the launches for a column cost more than the CPU's kernels.
+DEVICE_MIN_FFT_LOG_SIZE = 16
 
 # The sizes a device's pack has the FFT's layers for, as powers of two, from
 # the fewest rows up: on a device a layer is one launch over a whole column,
@@ -189,6 +203,34 @@ DEVICE_MAX_FFT_LOG_SIZE = 24
 # How many threads of a device are started together for a kernel that does a
 # row to a thread: a warp of a CUDA card.
 DEVICE_LOCAL = 32
+
+# The rows a launch does of a device's pack that was asked for no fewest
+# number of rows, as powers of two, for everything that reads a column where
+# it lies on the device: the compression, the hashing of a layer of a tree
+# from the one below, the lifts, a point's weights and the sum of a column
+# times them, and FRI's quotients and folds. A column the FFT's kernels of
+# such a pack leave on the device has 2^16 values at the fewest.
+DEVICE_HASH_LOG_ROWS = (16, 20)
+
+# How many words a row has for a lift: a column's one value, or the eight
+# words of a hash's state.
+LIFT_WIDTHS = (1, 8)
+
+# The rows a launch of a constraint's kernel does in a device's pack that was
+# asked for no fewest number of rows, as a power of two. A constraint's
+# kernel is written at one size: writing one takes most of a second, and a
+# model has a hundred. A table of fewer rows than these is the CPU's
+# kernels' to do, with its columns in host memory.
+DEVICE_CONSTRAINT_LOG_ROWS = 16
+
+# How many rows of a table a kernel of ``neighbour`` moves a column by, on
+# the rows a table's constraints are evaluated on: the row before, and the
+# row after.
+NEIGHBOUR_STEPS = (-1, 1)
+
+# How many values a kernel of ``pick`` reads, each from a place of its own.
+# tinygrad writes one kernel for up to this many buffers and no more.
+PICK_WORDS = 16
 
 
 # ---------------------------------------------------------------------------
@@ -852,6 +894,107 @@ def prefix_sum(carry: Tensor, values: Tensor, shift: Tensor) -> Tensor:
 
 
 # ---------------------------------------------------------------------------
+# A column at a point, from columns that are on a device
+# ---------------------------------------------------------------------------
+#
+# The proof library evaluates a column at a point outside its domain as a sum
+# over the column's values, each times a weight of the point's. The weights
+# are made once for a domain and a point. On the CPU they are the proof
+# library's own, and ``inner_product`` is the sum. A column that is on a
+# device is summed there, with weights that were made there: these two
+# kernels, which are a device's alone.
+#
+# What they write is below P, as for FRI's quotients.
+
+
+def barycentric_weights(x: Tensor, y: Tensor, constants: Tensor) -> Tensor:
+    """A point's weight at each row of a domain: the proof library's
+    ``barycentric_weights``, as its SIMD backend makes them.
+
+    ``x`` and ``y`` are the row's point of the domain, ``rows`` uint32 each
+    in [0, P], the rows in the domain's bit-reversed order from an even
+    row on. ``constants`` are twelve uint32 below P, for the point
+    ``(px, py)``: the four coordinates of ``px``, the four of ``py``, and the
+    four of a scale that is the same for every row of the domain.
+
+    With ``h`` the point less the row's, ``h.x = px x + py y`` and
+    ``h.y = py x - px y``, the weight is ``scale (1 + h.x) / h.y``, and its
+    negative at every other row: the rows of a pair are each other's
+    conjugates.
+    """
+    rows = x.shape[0]
+    assert rows % 2 == 0 and y.shape == (rows,) and constants.shape == (12,)
+    k = [constants[i].reshape(1) for i in range(12)]
+    px, py = [each.expand(rows) for each in k[0:4]], [each.expand(rows) for each in k[4:8]]
+    upper = [_reduced(_folded(px[c], x) + _folded(py[c], y) + (c == 0)) for c in range(4)]
+    lower = [_reduced(_folded(py[c], x) + _taken(_folded(px[c], y))) for c in range(4)]
+    ratio = [_reduced(total) for total in _secure_product(upper, _secure_inverse(lower))]
+    scale = [
+        Tensor.stack(each.expand(rows // 2), P - each.expand(rows // 2), dim=1).reshape(rows)
+        for each in k[8:12]
+    ]
+    return _coordinates([_reduced(total) for total in _secure_product(scale, ratio)])
+
+
+def inner_product_parts(values: Tensor, weights: Tensor, parts: int) -> Tensor:
+    """The sum over the rows of ``values`` times ``weights``, in ``parts``
+    parts: for each run of the rows, the four coordinates of its sum, below
+    P. The first coordinate of every part comes first, then the second, the
+    third and the fourth: a column of the extension field, which
+    ``sum_rows`` adds up.
+
+    ``values`` are ``rows`` uint32 in [0, P]. ``weights`` are ``4 * rows``
+    uint32 in [0, P], the four coordinates one after another, as
+    :func:`barycentric_weights` writes them. A part is at most 2^8 rows, so
+    its sum of products, each folded to below 2^32, is below 2^40.
+    """
+    rows = values.shape[0]
+    assert weights.shape == (4 * rows,) and rows % parts == 0 and rows // parts <= 1 << 8
+    v = values.reshape(1, parts, rows // parts)
+    w = weights.reshape(4, parts, rows // parts)
+    return _reduced(_folded(v, w).sum(axis=2)).reshape(4 * parts).contiguous()
+
+
+def neighbour(values: Tensor, log_rows: int, step: int) -> Tensor:
+    """A column's values at the row ``step`` on from each row, on the rows a
+    table's constraints are evaluated on: at each place, the value at the
+    proof library's ``offset_bit_reversed_circle_domain_index`` of it.
+
+    ``values`` are ``2^log_rows`` uint32 in the bit-reversed order of a
+    circle domain. Put in the domain's own order they are two halves, and a
+    row ``step`` on is ``step`` places further round the first half, and
+    ``step`` places back round the second: the two halves are walked in
+    opposite senses. So the index's bits are turned round, each half is
+    rolled, and the bits are turned back. Nothing is computed: every value
+    written is a value read.
+
+    ``step`` is in places of a half: for a table of ``2^d`` rows, a row
+    ``offset`` on is ``offset * 2^(log_rows - d - 1)`` places.
+    """
+    n, half = 1 << log_rows, 1 << log_rows >> 1
+    assert values.shape == (n,) and log_rows >= 2 and step != 0
+    turned = tuple(reversed(range(log_rows)))
+    natural = values.reshape(*(2,) * log_rows).permute(*turned).reshape(2, half)
+    moved = Tensor.stack(natural[0].roll(-step), natural[1].roll(step), dim=0)
+    return moved.reshape(*(2,) * log_rows).permute(*turned).reshape(n).contiguous()
+
+
+def pick(words: list[Tensor]) -> Tensor:
+    """One value from each of ``words``, which are a word each, one after
+    another: a few values of a column, each read from its own place. Nothing
+    is computed."""
+    assert all(word.shape == (1,) for word in words)
+    return Tensor.cat(*words).contiguous()
+
+
+def inner_product_parts_of(log_rows: int) -> int:
+    """How many parts a kernel of ``inner_product_parts`` for ``2^log_rows``
+    rows sums them in: runs of 2^8 rows, and sixteen parts at the fewest,
+    which is the fewest rows ``sum_rows`` adds up."""
+    return max(16, 1 << log_rows >> 8)
+
+
+# ---------------------------------------------------------------------------
 # BLAKE2s's compression function, as a tinygrad program
 # ---------------------------------------------------------------------------
 #
@@ -960,6 +1103,33 @@ def blake2s_compress_rows(state: Tensor, message: list[Tensor], parameters: Tens
     return Tensor.stack(*out, dim=1).reshape(8 * rows).contiguous()
 
 
+def blake2s_compress_pairs(state: Tensor, pairs: Tensor, parameters: Tensor) -> Tensor:
+    """The compression of every row, as :func:`blake2s_compress_rows`, with
+    each row's message read from one buffer: ``pairs`` is ``16 * rows``
+    uint32, a row's sixteen words together, which are two hashes of a
+    Merkle tree's layer one after the other. So the layer above is made
+    from a layer where it lies, with nothing moved."""
+    rows = state.shape[0] // 8
+    assert pairs.shape == (16 * rows,)
+    words = pairs.reshape(rows, 16)
+    return blake2s_compress_rows(state, [words[:, word] for word in range(16)], parameters)
+
+
+def lift(values: Tensor, log_rows: int, log_ratio: int, width: int) -> Tensor:
+    """A column's rows as the rows of a column ``2^log_ratio`` times larger:
+    the proof library's lifting, which no arithmetic is done in.
+
+    Columns are in bit-reversed order, where a smaller domain's points are
+    the larger's taken in runs, a pair to a run: row ``i`` of the larger is
+    row ``((i >> (log_ratio + 1)) << 1) | (i & 1)`` of the smaller. ``values``
+    is ``2^(log_rows - log_ratio)`` rows of ``width`` uint32 each, and the
+    result ``2^log_rows`` rows."""
+    pairs = 1 << (log_rows - log_ratio - 1)
+    assert values.shape == (2 * pairs * width,)
+    lifted = values.reshape(pairs, 1, 2, width).expand(pairs, 1 << log_ratio, 2, width)
+    return lifted.reshape(width << log_rows).contiguous()
+
+
 # ---------------------------------------------------------------------------
 # Rendering: a tinygrad program as a device's source, without running it
 # ---------------------------------------------------------------------------
@@ -1002,6 +1172,8 @@ class Kernel:
     launch: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
     # For a device's kernel: what the device's compiler made of the source.
     image: bytes | None = None
+    # For a kernel of ``neighbour``: how many places it moves a column by.
+    step: int | None = None
 
     def as_json(self, image: tuple[int, int] | None = None) -> dict:
         """The kernel's record in a manifest. ``image`` is where a device's
@@ -1015,6 +1187,7 @@ class Kernel:
             "log_size": self.log_size,
             **({} if self.layer is None else {"layer": self.layer}),
             **({} if self.structure is None else {"structure": self.structure}),
+            **({} if self.step is None else {"step": self.step}),
             "function": self.function,
             "arguments": [argument.as_json() for argument in self.arguments],
             **device,
@@ -1351,6 +1524,68 @@ def render_blake2s_compress(log_rows: int, device: str = CPU, arch: str | None =
     )
 
 
+@functools.lru_cache(maxsize=None)
+def render_blake2s_compress_pairs(
+    log_rows: int, device: str = CUDA, arch: str | None = None
+) -> Kernel:
+    """The kernel that makes ``2^log_rows`` hashes of a Merkle tree's layer
+    from the twice as many of the layer below, where they lie: for a device
+    alone, which is where a layer can be left. The prover's CPU kernels read
+    a layer a word at a time, from memory that is the prover's own."""
+    if device == CPU or log_rows not in DEVICE_LOG_ROWS:
+        raise ValueError(f"no hashing of 2^{log_rows} pairs on {device}")
+    rows = 1 << log_rows
+    state, pairs = _empty("state", 8 * rows), _empty("pairs", 16 * rows)
+    parameters = _empty("parameters", 2)
+    output = blake2s_compress_pairs(state[0], pairs[0], parameters[0])
+    return _kernel(
+        BLAKE2S_COMPRESS_PAIRS,
+        log_rows,
+        None,
+        output,
+        [state, pairs, parameters],
+        in_order=False,
+        unrolled=1,
+        device=device,
+        arch=arch,
+    )
+
+
+def lift_log_ratios(log_rows: int) -> tuple[int, ...]:
+    """The ratios a pack has the lift to ``2^log_rows`` rows for, as powers
+    of two. The largest reads one pair of rows, which is what a lift by any
+    greater ratio reads for as many rows: the prover uses it for those."""
+    return tuple(range(1, log_rows))
+
+
+@functools.lru_cache(maxsize=None)
+def render_lift(
+    log_rows: int, log_ratio: int, width: int, device: str = CUDA, arch: str | None = None
+) -> Kernel:
+    """The kernel that lifts rows of ``width`` words to ``2^log_rows`` rows
+    of a column ``2^log_ratio`` times larger: for a device alone. The
+    manifest gives the ratio and the width by the sizes of the two
+    buffers."""
+    known = log_rows in DEVICE_LOG_ROWS and log_ratio in lift_log_ratios(log_rows)
+    if device == CPU or not known or width not in LIFT_WIDTHS:
+        raise ValueError(
+            f"no lift of rows of {width} words by 2^{log_ratio} to 2^{log_rows} rows on {device}"
+        )
+    values = _empty("values", width << (log_rows - log_ratio))
+    output = lift(values[0], log_rows, log_ratio, width)
+    return _kernel(
+        LIFT,
+        log_rows,
+        None,
+        output,
+        [values],
+        in_order=True,
+        suffix=f"_by_{log_ratio}_of_{width}",
+        device=device,
+        arch=arch,
+    )
+
+
 def _secure_rows(log_rows: int, what: str, device: str = CPU) -> int:
     if log_rows not in _sizes(device, SECURE_LOG_ROWS, DEVICE_LOG_ROWS):
         raise ValueError(f"no {what} of 2^{log_rows} rows")
@@ -1445,6 +1680,99 @@ def render_combine_quotients(log_rows: int, device: str = CPU, arch: str | None 
         unrolled=0,
         device=device,
         arch=arch,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_barycentric_weights(
+    log_rows: int, device: str = CUDA, arch: str | None = None
+) -> Kernel:
+    """The kernel for a point's weights at ``2^log_rows`` rows of a domain:
+    for a device alone, where the weights are left for the columns that are
+    summed with them there."""
+    if device == CPU or log_rows not in DEVICE_LOG_ROWS:
+        raise ValueError(f"no weights of 2^{log_rows} rows on {device}")
+    rows = 1 << log_rows
+    x, y, constants = _empty("x", rows), _empty("y", rows), _empty("constants", 12)
+    return _kernel(
+        BARYCENTRIC_WEIGHTS,
+        log_rows,
+        None,
+        barycentric_weights(x[0], y[0], constants[0]),
+        [x, y, constants],
+        in_order=False,
+        unrolled=0,
+        device=device,
+        arch=arch,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_inner_product_parts(
+    log_rows: int, device: str = CUDA, arch: str | None = None
+) -> Kernel:
+    """The kernel that sums ``2^log_rows`` rows of a column times a point's
+    weights, in parts: for a device alone, which is where a column and the
+    weights can both be left. The manifest gives the number of parts by the
+    size of what is written."""
+    if device == CPU or log_rows not in DEVICE_LOG_ROWS:
+        raise ValueError(f"no sum in parts of 2^{log_rows} rows on {device}")
+    rows = 1 << log_rows
+    values, weights = _empty("values", rows), _empty("weights", 4 * rows)
+    output = inner_product_parts(values[0], weights[0], inner_product_parts_of(log_rows))
+    return _kernel(
+        INNER_PRODUCT_PARTS,
+        log_rows,
+        None,
+        output,
+        [values, weights],
+        in_order=True,
+        device=device,
+        arch=arch,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def render_neighbour(
+    log_rows: int, step: int, device: str = CUDA, arch: str | None = None
+) -> Kernel:
+    """The kernel that gives a column's ``2^log_rows`` values each from the
+    row ``step`` places on: for a device alone, where a constraint that
+    reads a neighbouring row finds the column. The CPU's kernels are handed
+    such values a block at a time, gathered by the prover."""
+    import dataclasses
+
+    known = 5 < log_rows <= DEVICE_MAX_FFT_LOG_SIZE + 1 and step in NEIGHBOUR_STEPS
+    if device == CPU or not known:
+        raise ValueError(f"no neighbouring rows {step} on of 2^{log_rows} rows on {device}")
+    values = _empty("values", 1 << log_rows)
+    kernel = _kernel(
+        NEIGHBOUR,
+        log_rows,
+        None,
+        neighbour(values[0], log_rows, step),
+        [values],
+        in_order=True,
+        suffix=f"_{'back' if step < 0 else 'on'}_{abs(step)}",
+        device=device,
+        arch=arch,
+    )
+    return dataclasses.replace(kernel, step=step)
+
+
+@functools.lru_cache(maxsize=None)
+def render_pick(device: str = CUDA, arch: str | None = None) -> Kernel:
+    """The kernel that reads :data:`PICK_WORDS` values, each from a place of
+    its own: for a device alone, where a column is opened at the queries
+    without being fetched. The manifest gives it the size 0: it is of no
+    number of rows. It takes its buffers in an order tinygrad chooses, and
+    the prover hands them over by role."""
+    if device == CPU:
+        raise ValueError(f"no pick of words on {device}")
+    words = [_empty(f"word_{index}", 1) for index in range(PICK_WORDS)]
+    output = pick([word for word, _ in words])
+    return _kernel(
+        PICK, 0, None, output, words, in_order=False, suffix=f"_of_{PICK_WORDS}", device=device, arch=arch
     )
 
 
@@ -1665,17 +1993,21 @@ def render_device_pack(
     """The two files of a pack for a device other than the CPU: the kernels
     as the device loads them, one after another, and the manifest.
 
-    **Without** ``min_log_rows`` it has what is quicker on a device while
-    columns are kept in the prover's own memory: the FFT's layers for whole
-    columns of ``2^20`` values and more. Everything else is quicker on the
-    CPU's kernels than the values are to send, and the prover does it with
-    them.
+    **Without** ``min_log_rows`` it has what reads a column where it lies
+    on a device and leaves its result there, for columns of ``2^16`` values
+    and more: the FFT's layers for whole columns; for ``2^16`` and ``2^20``
+    rows a launch, what hashes a tree (the compression, the hashing of a
+    layer from the one below, and the lifts), a point's weights and the sum
+    of a column times them, FRI's quotients and folds, and the lookup
+    argument's fractions; the constraints of ``structures``, ``2^16`` rows a
+    launch, with a column's values at a neighbouring row; and the pick of a
+    column's values at the queries. A smaller column the prover keeps in its
+    own memory, where the CPU's kernels are quicker than the values are to
+    send.
 
-    **With** ``min_log_rows`` it has every operation a device has kernels
-    for, for that many rows and more, as a power of two: the compression, the
-    FFT's layers, FRI's quotients and folds, the lookup argument's fractions
-    and the constraints of ``structures``. That is for holding a device's
-    kernels to the proof library's results, and for measuring a device. The
+    **With** ``min_log_rows`` it has the same for that many rows and more,
+    as a power of two. That is for holding a device's kernels to the proof
+    library's results, and for measuring a device. The lookup argument's
     sums are the CPU's kernels' either way.
 
     ``max_log_size`` is the largest column the pack has kernels for, as a
@@ -1694,20 +2026,34 @@ def render_device_pack(
             f"a device's kernels are for columns of 2^{DEVICE_FFT_LOG_SIZES[0]} to "
             f"2^{DEVICE_FFT_LOG_SIZES[-1]} values at the most, not 2^{max_log_size}"
         )
+    by_name = sorted(set(structures), key=structure_name)
     if min_log_rows is None:
-        rows, by_name, constraint_rows = (), [], 0
         fewest = DEVICE_MIN_FFT_LOG_SIZE
+        hashed = tuple(size for size in DEVICE_HASH_LOG_ROWS if size <= max_log_size)
+        # A table's constraints are evaluated on twice its rows: a pack for
+        # columns too small for a launch of them has none.
+        constraint_rows = DEVICE_CONSTRAINT_LOG_ROWS
+        if constraint_rows > max_log_size + 1:
+            by_name = []
     else:
-        rows = tuple(size for size in device_log_rows(min_log_rows) if size <= max_log_size)
-        by_name = sorted(set(structures), key=structure_name)
+        hashed = tuple(size for size in device_log_rows(min_log_rows) if size <= max_log_size)
         fewest = min_log_rows
-    fft = [size for size in DEVICE_FFT_LOG_SIZES if fewest <= size <= max_log_size]
-    if min_log_rows is not None:
         # A constraint's kernel is written at one size: writing one takes
         # most of a second, and a model has a hundred.
         constraint_rows = max(min_log_rows, CONSTRAINT_LOG_ROWS)
+    fft = [size for size in DEVICE_FFT_LOG_SIZES if fewest <= size <= max_log_size]
+    # The rows a table's constraints are evaluated on are twice the table's,
+    # and a table is of a size the FFT's kernels are for.
+    neighbours = [size + 1 for size in fft]
     kernels = (
-        [render_blake2s_compress(log_rows, **on) for log_rows in rows]
+        [render_blake2s_compress(log_rows, **on) for log_rows in hashed]
+        + [render_blake2s_compress_pairs(log_rows, **on) for log_rows in hashed]
+        + [
+            render_lift(log_rows, log_ratio, width, **on)
+            for log_rows in hashed
+            for log_ratio in lift_log_ratios(log_rows)
+            for width in LIFT_WIDTHS
+        ]
         + [
             render(log_size, layer, **on)
             for render in (render_evaluate_layer, render_interpolate_layer)
@@ -1717,19 +2063,31 @@ def render_device_pack(
         + [render_scale(log_size, **on) for log_size in fft]
         + [
             render_accumulate_numerators(log_rows, columns, **on)
-            for log_rows in rows
+            for log_rows in hashed
             for columns in NUMERATOR_COLUMNS
         ]
         + [
             render(log_rows, **on)
-            for render in (render_combine_quotients, render_fold_line, render_fold_circle_into_line)
-            for log_rows in rows
+            for render in (
+                render_combine_quotients,
+                render_fold_line,
+                render_fold_circle_into_line,
+                render_barycentric_weights,
+                render_inner_product_parts,
+            )
+            for log_rows in hashed
         ]
         + [
             render_lookup_fractions(log_rows, entries, **on)
-            for log_rows in rows
+            for log_rows in hashed
             for entries in LOOKUP_ENTRIES
         ]
+        + [
+            render_neighbour(log_rows, step, **on)
+            for log_rows in neighbours
+            for step in NEIGHBOUR_STEPS
+        ]
+        + ([render_pick(**on)] if fft else [])
         + [render_constraint(text, constraint_rows, **on) for text in by_name]
     )
     names = [kernel.function for kernel in kernels]

@@ -17,6 +17,7 @@ use stwo::core::channel::Blake2sChannel;
 use stwo::core::fields::m31::{BaseField, P};
 use stwo::prover::backend::simd::column::BaseColumn;
 use stwo::prover::backend::simd::SimdBackend;
+use stwo::prover::backend::Column;
 use tinystark_prover::air::Bus;
 use tinystark_prover::backend::{ProverBackend, TinygradBackend};
 use tinystark_prover::prove::{Entry, Num, Val};
@@ -29,8 +30,10 @@ fn held(words: &[u32]) -> BaseColumn {
     BaseColumn::from_cpu(&values)
 }
 
-fn words(column: &BaseColumn) -> Vec<u32> {
-    column.as_slice().iter().map(|value| value.0).collect()
+/// A column's values as the words they are held in, with nothing reduced,
+/// whichever backend's column it is.
+fn words(column: &impl Column<BaseField>) -> Vec<u32> {
+    column.to_cpu().iter().map(|value| value.0).collect()
 }
 
 /// Values below P, some of them zero and some zeros held as P.

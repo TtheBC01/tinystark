@@ -16,11 +16,21 @@
 //! This file hands them a column a block of rows at a time, moves each
 //! entry's values to where a kernel reads them, and finds a row's place in a
 //! column that is stored in bit-reversed order. It does no arithmetic.
+//!
+//! **On a device** a table's fractions are made for all its columns in one
+//! call, and left there: [`KernelPack::lookup_columns_on_device`]. The
+//! entries' columns are sent once, and the copies and fills that put a
+//! launch's values where the kernel reads them are the device's driver's.
+//! The two sums are the CPU's kernels' still: the last column is fetched
+//! for them.
 
 use std::sync::atomic::Ordering;
 
 use stwo::core::utils::{bit_reverse_index, coset_index_to_circle_domain_index};
 
+use super::cuda;
+use super::opening::{further, spread, Held};
+use super::resident::{self, CardColumn, Layout};
 use super::secure::{copy_out, in_runs_of, order_of, MAX_DEVICE_LOG_ROWS, MIN_SECURE_LOG_ROWS};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
@@ -343,9 +353,209 @@ impl KernelPack {
         self.device_done(kernel.on_device(), rows * entries.len())
     }
 
+    /// The rows of a launch of the device's fractions for columns of `rows`
+    /// rows, as a power of two, if it has them for columns of one entry and
+    /// of two.
+    fn fractions_block(&self, rows: usize) -> Option<u32> {
+        self.device_block(rows, |log_block| {
+            (1..=2).all(|entries| {
+                self.fractions
+                    .get(&(log_block, entries))
+                    .is_some_and(|kernel| kernel.on_device())
+            })
+        })
+    }
+
+    /// Whether the device makes the fractions of a table of `rows` rows and
+    /// leaves them there: [`KernelPack::lookup_columns_on_device`].
+    pub fn device_fractions(&self, rows: usize) -> bool {
+        self.fractions_block(rows).is_some()
+    }
+
+    /// [`KernelPack::lookup_fractions`] for every column of a table at
+    /// once, on the device: each of `columns` is the entries of one column,
+    /// one or two, and its fractions are added to the column before it.
+    /// Returns the four coordinates of each, left on the device.
+    ///
+    /// An entry's columns are in the prover's memory, where the prover
+    /// built them, and each is sent once for the table, however many
+    /// entries read it. A launch's rows of each value are copied on the
+    /// device to where the kernel reads them, and a value that is the same
+    /// at every row is filled in. Nothing is fetched.
+    pub fn lookup_columns_on_device(
+        &self,
+        columns: &[&[LookupEntry<'_>]],
+        elements: &[u32; LOOKUP_ELEMENTS],
+        rows: usize,
+    ) -> Result<Vec<[CardColumn; COORDINATES]>, String> {
+        if !rows.is_power_of_two() || rows < 1 << MIN_SECURE_LOG_ROWS {
+            return Err(format!(
+                "columns of fractions of {rows} rows: a power of two of them, 16 at least"
+            ));
+        }
+        for entries in columns {
+            if !(1..=2).contains(&entries.len()) {
+                return Err(format!(
+                    "a column of {} entries' fractions: it is of one or of two",
+                    entries.len()
+                ));
+            }
+            for entry in entries.iter() {
+                if entry.values.len() > LOOKUP_TUPLE {
+                    return Err(format!(
+                        "an entry of {} values: the relation combines {LOOKUP_TUPLE} at most",
+                        entry.values.len()
+                    ));
+                }
+            }
+        }
+        // Every column an entry reads, once.
+        let mut read: Vec<&[u32]> = Vec::new();
+        let of_entries = columns.iter().flat_map(|entries| entries.iter());
+        for entry in of_entries {
+            let values = entry.values.iter().filter_map(|value| match value {
+                LookupValue::Column(of) => Some(*of),
+                LookupValue::Constant(_) => None,
+            });
+            let multiplicity = match entry.multiplicity {
+                Multiplicity::One => None,
+                Multiplicity::Column(of) | Multiplicity::Negated(of) => Some(of),
+            };
+            for of in values.chain(multiplicity) {
+                if of.len() != rows {
+                    return Err(format!(
+                        "an entry's column is not of the {rows} rows of its fractions"
+                    ));
+                }
+                if !read.iter().any(|known| std::ptr::eq(*known, of)) {
+                    read.push(of);
+                }
+            }
+        }
+        let Some(log_block) = self.fractions_block(rows) else {
+            return Err(format!(
+                "the device has no columns of entries' fractions that fit {rows} rows"
+            ));
+        };
+        let block = 1usize << log_block;
+        let card = cuda::device()?;
+        let session = &mut card.session()?;
+        let mut held = Held::default();
+        resident::make_room(session, 4 * COORDINATES * rows * columns.len())?;
+        let mut there = Vec::with_capacity(read.len());
+        for of in &read {
+            let which = held.sent(session, of)?;
+            there.push(held.at(which, 0));
+        }
+        let at = |of: &[u32]| {
+            let which = read.iter().position(|known| std::ptr::eq(*known, of));
+            there[which.expect("every column was sent above")]
+        };
+        let elements = held.sent(session, elements)?;
+        // Each column's signs at a place of its own, sixteen words on from
+        // the one before: see the constants of FRI's quotient.
+        const APART: usize = 16;
+        let mut signs = vec![0u32; APART * columns.len().max(1)];
+        for (into, entries) in signs.chunks_exact_mut(APART).zip(columns) {
+            for (sign, entry) in into.iter_mut().zip(entries.iter()) {
+                *sign = match entry.multiplicity {
+                    Multiplicity::Negated(_) => P - 1,
+                    _ => 1,
+                };
+            }
+        }
+        let signs = held.sent(session, &signs)?;
+        let before = held.take(session, COORDINATES * block)?;
+        let wrote = held.take(session, COORDINATES * block)?;
+        let values = held.take(session, WIDTH * 2 * block)?;
+        let mut made: Vec<[usize; COORDINATES]> = Vec::with_capacity(columns.len());
+        for (index, entries) in columns.iter().enumerate() {
+            let kernel = &self.fractions[&(log_block, entries.len())];
+            let mut mine = [0; COORDINATES];
+            for which in &mut mine {
+                *which = held.take(session, rows)?;
+            }
+            let into = mine.map(|which| held.at(which, 0));
+            let previous = made.last().map(|last| last.map(|which| held.at(which, 0)));
+            for first in (0..rows).step_by(block) {
+                // The column before, a launch's rows of each coordinate; or
+                // nothing, for the first.
+                match previous {
+                    Some(previous) => {
+                        for (c, coordinate) in previous.into_iter().enumerate() {
+                            session.copy(
+                                held.at(before, c * block),
+                                further(coordinate, first),
+                                block,
+                            )?;
+                        }
+                    }
+                    None => session.fill(held.at(before, 0), 0, COORDINATES * block)?,
+                }
+                // Each entry's six values and then its multiplicity, a
+                // launch's rows of each: a value it does not have is zero.
+                let mut place = 0;
+                for entry in entries.iter() {
+                    for slot in 0..LOOKUP_TUPLE {
+                        let into = held.at(values, place * block);
+                        match entry.values.get(slot) {
+                            Some(LookupValue::Column(of)) => {
+                                session.copy(into, further(at(of), first), block)?
+                            }
+                            Some(LookupValue::Constant(value)) => {
+                                session.fill(into, *value, block)?
+                            }
+                            None => session.fill(into, 0, block)?,
+                        }
+                        place += 1;
+                    }
+                    let into = held.at(values, place * block);
+                    match entry.multiplicity {
+                        Multiplicity::One => session.fill(into, 1, block)?,
+                        Multiplicity::Column(of) | Multiplicity::Negated(of) => {
+                            session.copy(into, further(at(of), first), block)?
+                        }
+                    }
+                    place += 1;
+                }
+                let inputs = [
+                    held.at(before, 0),
+                    held.at(values, 0),
+                    held.at(elements, 0),
+                    held.at(signs, APART * index),
+                ];
+                kernel.launch(session, held.at(wrote, 0), &inputs)?;
+                spread(session, into, held.at(wrote, 0), first, block)?;
+            }
+            made.push(mine);
+        }
+        let kept: Vec<[CardColumn; COORDINATES]> = made
+            .into_iter()
+            .map(|mine| mine.map(|which| CardColumn::keep(session, held.kept(which), Layout::Held)))
+            .collect();
+        drop(held);
+        resident::settle(session)?;
+        let entries: usize = columns.iter().map(|entries| entries.len()).sum();
+        self.lookup_rows[0].fetch_add((rows * entries) as u64, Ordering::Relaxed);
+        self.device_tables[1].fetch_add(1, Ordering::Relaxed);
+        self.device_done(true, rows * entries)?;
+        Ok(kept)
+    }
+
     /// The sum of `column` over its rows: the four coordinates of a value
     /// of the extension field, each below P.
     pub fn sum_rows(&self, column: [&[u32]; COORDINATES]) -> Result<[u32; COORDINATES], String> {
+        let sum = self.sum_of_rows(column)?;
+        self.lookup_rows[1].fetch_add(column[0].len() as u64, Ordering::Relaxed);
+        Ok(sum)
+    }
+
+    /// [`KernelPack::sum_rows`], not counted among the lookup argument's
+    /// rows: the same sum for another driver.
+    pub(super) fn sum_of_rows(
+        &self,
+        column: [&[u32]; COORDINATES],
+    ) -> Result<[u32; COORDINATES], String> {
         let rows = rows_of(&column, "a sum over rows")?;
         let log_block = block_log(rows, &BLOCK_LOG_ROWS);
         let Some(kernel) = self.sums_of_rows.get(&log_block) else {
@@ -373,7 +583,6 @@ impl KernelPack {
             unsafe { kernel.call(into.as_mut_ptr(), &[carry.as_ptr(), values.as_ptr()]) };
             held = 1 - held;
         }
-        self.lookup_rows[1].fetch_add(rows as u64, Ordering::Relaxed);
         Ok(sums[held])
     }
 

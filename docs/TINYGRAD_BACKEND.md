@@ -296,7 +296,7 @@ the owner's word on 2026-12-25, on this machine's card; step 9 waits:
 | # | Step | Done when |
 | --- | --- | --- |
 | 8 | **A CUDA loader**, then other devices one at a time. **[Built for CUDA](#step-8-built-a-loader-for-a-cuda-card)** | The same tests on each, and the timings |
-| 9 | **Columns that live on the device**, if the timings say transfers are what is left | Its own plan |
+| 9 | **Columns that live on the device**, if the timings say transfers are what is left | Its own plan: [approved on 2026-12-25](DEVICE_COLUMNS.md), with five of its six steps built: the last, [a table's constraints and its lookup columns on the card](DEVICE_COLUMNS.md#step-5-built-a-tables-constraints-and-its-lookup-columns-on-the-card). The sixth is a measurement on a rented machine |
 
 *From [the reading on this machine's card](#a-reading-on-this-machines-card), 2026-12-25:*
 transfers are what is left. With host columns a loader gains little, and step 9 is where a

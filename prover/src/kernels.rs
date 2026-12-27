@@ -46,14 +46,27 @@
 //! each is launched. `kernels/cuda.rs` is the card: memory, copies and
 //! launches. A prover with a device's pack still has the CPU's, and does
 //! with it what the device's pack has no kernel for: columns too small to be
-//! worth a trip to the device, and the sums. Columns stay in the prover's
-//! own memory either way.
+//! worth a trip to the device, and the sums.
+//!
+//! **A column may stay on the device.** `kernels/resident.rs` is a column's
+//! values in the device's memory, from the operation that made them until
+//! something on the host reads them or the device has no room. The FFT's
+//! drivers leave their results there, and the hashing of a tree reads them
+//! there. `kernels/opening.rs` is what follows a commitment, from columns
+//! that are there: a column at a point, FRI's quotient and FRI's folds. A
+//! table's constraints are evaluated there from its columns where they
+//! are, its lookup columns' fractions are made there, and a column is
+//! opened at a proof's queries by a few values read together:
+//! `docs/DEVICE_COLUMNS.md`. What is left to the CPU's kernels is a column
+//! too small for a launch, and the lookup argument's sums.
 
 mod blake2s;
 mod constraints;
 mod cuda;
 mod fft;
 mod lookup;
+mod opening;
+mod resident;
 mod secure;
 mod sum;
 
@@ -67,9 +80,19 @@ use std::sync::Arc;
 use serde::Deserialize;
 use stwo::core::vcs::blake2_hash::Blake2sHasher;
 
-pub use constraints::{Constraint, ConstraintValue, CONSTRAINT_LOG_ROWS};
-pub use fft::{Direction, Evaluation, Interpolation, BLOCK_LOG_SIZE, MIN_FFT_LOG_SIZE};
+pub use constraints::{
+    Constraint, ConstraintValue, DeviceConstraint, DeviceConstraintValue, CONSTRAINT_LOG_ROWS,
+};
+pub use fft::{
+    DeviceEvaluation, DeviceInterpolation, Direction, Evaluation, Interpolation, BLOCK_LOG_SIZE,
+    MIN_FFT_LOG_SIZE,
+};
 pub use lookup::{LookupEntry, LookupValue, Multiplicity, LOOKUP_ELEMENTS, LOOKUP_TUPLE};
+pub use opening::{DeviceQuotientTerm, WEIGHT_CONSTANTS};
+pub(crate) use resident::{words_of, words_of_mut};
+pub use resident::{
+    CardColumn, CardWords, DeviceColumns, Layout, Pinned, Place, Placed, DEVICE_MEMORY_VARIABLE,
+};
 pub use secure::{Fold, QuotientTerm, MIN_SECURE_LOG_ROWS, QUOTIENT_CONSTANTS};
 pub use sum::{MAX_INNER_PRODUCT_LOG_ROWS, MIN_INNER_PRODUCT_LOG_ROWS};
 
@@ -100,6 +123,12 @@ const LOOKUP_FRACTIONS: &str = "lookup_fractions";
 const SUM_ROWS: &str = "sum_rows";
 const PREFIX_SUM: &str = "prefix_sum";
 const BLAKE2S_COMPRESS: &str = "blake2s_compress";
+const BLAKE2S_COMPRESS_PAIRS: &str = "blake2s_compress_pairs";
+const LIFT: &str = "lift";
+const BARYCENTRIC_WEIGHTS: &str = "barycentric_weights";
+const INNER_PRODUCT_PARTS: &str = "inner_product_parts";
+const NEIGHBOUR: &str = "neighbour";
+const PICK: &str = "pick";
 
 /// The environment variable that names the C compiler. Unset, it is `cc`.
 pub const COMPILER_VARIABLE: &str = "CC";
@@ -145,6 +174,10 @@ struct KernelJson {
     /// For a constraint's kernel, the name of the structure it is of.
     #[serde(default)]
     structure: Option<String>,
+    /// For a kernel that moves a column to a neighbouring row: by how many
+    /// places.
+    #[serde(default)]
+    step: Option<i32>,
     function: String,
     arguments: Vec<ArgumentJson>,
     /// For a device's kernel: how many groups of threads it is launched as,
@@ -459,6 +492,11 @@ fn wanted_of(kernels: &[KernelJson]) -> Result<Vec<(Wanted, &KernelJson)>, Strin
             if name.is_empty() || !plain {
                 return Err(format!("{name:?} is not a function's name"));
             }
+            if kernel.step.is_some() && kernel.operation != NEIGHBOUR {
+                return Err(format!(
+                    "{name} is said to move a column by a step, and is no kernel that does"
+                ));
+            }
             let (what, described) = match kernel.operation.as_str() {
                 BLAKE2S_COMPRESS => (
                     Wanted::Compress(kernel.log_size, blake2s::order_of(kernel)?),
@@ -476,6 +514,12 @@ fn wanted_of(kernels: &[KernelJson]) -> Result<Vec<(Wanted, &KernelJson)>, Strin
                 LOOKUP_FRACTIONS => lookup::fractions_of(kernel)?,
                 SUM_ROWS => lookup::sum_of(kernel)?,
                 PREFIX_SUM => lookup::prefix_of(kernel)?,
+                BLAKE2S_COMPRESS_PAIRS => blake2s::pairs_of(kernel)?,
+                LIFT => blake2s::lift_of(kernel)?,
+                BARYCENTRIC_WEIGHTS => opening::weights_of(kernel)?,
+                INNER_PRODUCT_PARTS => opening::parts_kernel_of(kernel)?,
+                NEIGHBOUR => constraints::neighbour_of(kernel)?,
+                PICK => resident::pick_of(kernel)?,
                 other => {
                     return Err(format!(
                         "this prover has no operation {other:?}, which {name} is for"
@@ -513,6 +557,24 @@ impl<T> Shared<T> {
 /// What a kernel of a manifest is, once its record has been checked.
 enum Wanted {
     Compress(u32, [u8; blake2s::INPUTS]),
+    /// The hashing of a layer of a tree from the one below: the rows a
+    /// launch writes, as a power of two, and the order of its inputs.
+    CompressPairs(u32, [u8; blake2s::PAIR_INPUTS]),
+    /// A lift: the rows a launch writes and the ratio, as powers of two,
+    /// and the words of a row.
+    Lift(u32, u32, usize),
+    /// A point's weights: the rows a launch writes, as a power of two, and
+    /// the order of its inputs.
+    Weights(u32, Vec<u8>),
+    /// The sum of a column times weights, in parts: the rows a launch
+    /// sums, as a power of two.
+    Parts(u32),
+    /// A column's values at a neighbouring row: the rows, as a power of
+    /// two, and how many places on.
+    Neighbour(u32, i32),
+    /// A few values of a column, each from its own place: the order of its
+    /// inputs.
+    Pick(Vec<u8>),
     Layer(Direction, u32, u32),
     Scale(u32),
     InnerProduct(u32),
@@ -579,6 +641,27 @@ pub struct KernelPack {
     /// FFT's layers and `scale` over whole columns; and the constraints'
     /// kernels of a launch's size.
     device_compress: BTreeMap<u32, blake2s::CardCompress>,
+    /// A device's hashing of a layer of a tree from the one below, by the
+    /// rows a launch writes, as a power of two; and its lifts, by those
+    /// rows and the ratio, as powers of two, and the words of a row.
+    device_pairs: BTreeMap<u32, blake2s::CardPairs>,
+    device_lifts: BTreeMap<(u32, u32, usize), cuda::Kernel>,
+    /// A device's kernels for a point's weights and for the sum of a column
+    /// times them, in parts, by the rows of a launch, as a power of two.
+    device_weights: BTreeMap<u32, secure::Ordered>,
+    device_parts: BTreeMap<u32, cuda::Kernel>,
+    /// A device's kernels for a column's values at a neighbouring row, by
+    /// the rows, as a power of two, and the places on; and its kernel that
+    /// reads a few values each from its own place.
+    device_neighbours: BTreeMap<(u32, i32), cuda::Kernel>,
+    device_pick: Option<secure::Ordered>,
+    /// How many tables have had their constraints evaluated on a device
+    /// from columns where they are, and how many their lookup columns made
+    /// there.
+    device_tables: [AtomicU64; 2],
+    /// How many bytes of hashes were fetched from a device once they were
+    /// made, and the nanoseconds the copies took.
+    hashes_fetched: [AtomicU64; 2],
     device_layers: BTreeMap<(Direction, u32, u32), cuda::Kernel>,
     device_scales: BTreeMap<u32, cuda::Kernel>,
     device_constraints: BTreeMap<String, constraints::ConstraintKernel>,
@@ -653,6 +736,14 @@ impl KernelPack {
             constraints: BTreeMap::new(),
             constraint_rows: AtomicU64::new(0),
             device_compress: BTreeMap::new(),
+            device_pairs: BTreeMap::new(),
+            device_lifts: BTreeMap::new(),
+            device_weights: BTreeMap::new(),
+            device_parts: BTreeMap::new(),
+            device_neighbours: BTreeMap::new(),
+            device_pick: None,
+            device_tables: [AtomicU64::new(0), AtomicU64::new(0)],
+            hashes_fetched: [AtomicU64::new(0), AtomicU64::new(0)],
             device_layers: BTreeMap::new(),
             device_scales: BTreeMap::new(),
             device_constraints: BTreeMap::new(),
@@ -683,6 +774,16 @@ impl KernelPack {
                         unsafe { std::mem::transmute::<*mut c_void, blake2s::Function>(address) };
                     pack.compress
                         .insert(log_rows, blake2s::Compress { function, order });
+                }
+                Wanted::CompressPairs(..)
+                | Wanted::Lift(..)
+                | Wanted::Weights(..)
+                | Wanted::Parts(..)
+                | Wanted::Neighbour(..)
+                | Wanted::Pick(..) => {
+                    return Err(format!(
+                        "{name} reads what is left on a device, and is a device's kernel alone"
+                    ));
                 }
                 Wanted::Layer(direction, log_size, layer) => {
                     let function =
@@ -863,6 +964,27 @@ impl KernelPack {
                     self.device_compress
                         .insert(log_rows, blake2s::CardCompress { kernel, order });
                 }
+                Wanted::CompressPairs(log_rows, order) => {
+                    self.device_pairs
+                        .insert(log_rows, blake2s::CardPairs { kernel, order });
+                }
+                Wanted::Lift(log_rows, log_ratio, width) => {
+                    self.device_lifts
+                        .insert((log_rows, log_ratio, width), kernel);
+                }
+                Wanted::Weights(log_rows, order) => {
+                    self.device_weights
+                        .insert(log_rows, secure::Ordered::on_card(kernel, order));
+                }
+                Wanted::Parts(log_rows) => {
+                    self.device_parts.insert(log_rows, kernel);
+                }
+                Wanted::Neighbour(log_rows, step) => {
+                    self.device_neighbours.insert((log_rows, step), kernel);
+                }
+                Wanted::Pick(order) => {
+                    self.device_pick = Some(secure::Ordered::on_card(kernel, order));
+                }
                 Wanted::Layer(direction, log_size, layer) => {
                     self.device_layers
                         .insert((direction, log_size, layer), kernel);
@@ -901,7 +1023,8 @@ impl KernelPack {
                 }
                 Wanted::InnerProduct(_) | Wanted::SumRows(..) | Wanted::PrefixSum(..) => {
                     return Err(format!(
-                        "{name} is a sum, which this prover does with the CPU's kernels"
+                        "{name} is a sum the CPU's kernels make, which this prover has no \
+                         device's kernel for"
                     ));
                 }
             }
@@ -945,6 +1068,45 @@ impl KernelPack {
             (Some(_), Ok(card)) => card.seconds(),
             _ => (0.0, 0.0),
         }
+    }
+
+    /// What the device's columns are taking of its memory, and what has
+    /// been done with them: nothing, for a pack with no device.
+    pub fn device_columns(&self) -> Option<DeviceColumns> {
+        self.device.as_ref()?;
+        resident::columns().ok()
+    }
+
+    /// Changes how many bytes of the device's memory its columns may take,
+    /// and moves out those that are over it. The device is the process's:
+    /// so is this, for every pack that has it.
+    pub fn set_device_memory(&self, bytes: usize) -> Result<(), String> {
+        if self.device.is_none() {
+            return Err("the pack has no device whose memory to give out".into());
+        }
+        resident::set_budget(bytes)
+    }
+
+    /// How many tables this pack has had a device evaluate the constraints
+    /// of, from columns where they are, and how many it has had a device
+    /// make the lookup columns of.
+    pub fn device_tables(&self) -> (u64, u64) {
+        let [constraints, lookups] = &self.device_tables;
+        (
+            constraints.load(Ordering::Relaxed),
+            lookups.load(Ordering::Relaxed),
+        )
+    }
+
+    /// How many bytes of hashes this pack has fetched from the device once
+    /// they were made there, and the seconds the copies took: a tree's
+    /// hashes are kept on the host.
+    pub fn device_hashes_fetched(&self) -> (u64, f64) {
+        let [bytes, nanoseconds] = &self.hashes_fetched;
+        (
+            bytes.load(Ordering::Relaxed),
+            nanoseconds.load(Ordering::Relaxed) as f64 * 1e-9,
+        )
     }
 
     /// What a driver ends with: `work` counted if a device did it, and

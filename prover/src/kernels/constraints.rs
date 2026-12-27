@@ -12,12 +12,21 @@
 //! the row or at the row a few before or after it in the table's own order,
 //! and carries the accumulator's block from one kernel to the next. It does
 //! no arithmetic.
+//!
+//! **On a device** the columns are read where they are:
+//! [`KernelPack::accumulate_constraints_on_device`]. A launch's rows of
+//! each value are copied there to where the kernel reads them, a row's
+//! coefficient is filled in, and a column that is read at a neighbouring
+//! row is first moved there whole by a kernel of the device's own, which
+//! computes nothing: every value it writes is a value it read.
 
 use std::sync::atomic::Ordering;
 
 use stwo::core::utils::offset_bit_reversed_circle_domain_index;
 
 use super::cuda;
+use super::opening::{further, keep_four, spread, Held};
+use super::resident::{self, CardColumn, Layout, Placed};
 use super::secure::{copy_out, in_runs_of, order_of, Chain, Ordered, MAX_DEVICE_LOG_ROWS};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
@@ -127,6 +136,44 @@ pub(super) fn constraint_of(kernel: &KernelJson) -> Result<(Wanted, String), Str
     ))
 }
 
+/// The rows a kernel of neighbouring rows is for, as powers of two: twice
+/// the rows of a table a device's FFT is for.
+const NEIGHBOUR_LOG_ROWS: std::ops::RangeInclusive<u32> = 6..=27;
+
+/// What the manifest entry of a kernel of neighbouring rows is, if it is
+/// one this prover can launch.
+pub(super) fn neighbour_of(kernel: &KernelJson) -> Result<(Wanted, String), String> {
+    let (name, log_rows) = (&kernel.function, kernel.log_size);
+    let step = kernel.step.filter(|step| *step != 0);
+    let (true, true, None, Some(step)) = (
+        kernel.on_device,
+        NEIGHBOUR_LOG_ROWS.contains(&log_rows),
+        kernel.layer,
+        step,
+    ) else {
+        return Err(format!(
+            "{name}: no neighbouring rows of 2^{log_rows} rows; they are a device's, of 2^{} to \
+             2^{} rows, a step on or back, and have no layer",
+            NEIGHBOUR_LOG_ROWS.start(),
+            NEIGHBOUR_LOG_ROWS.end()
+        ));
+    };
+    let rows = 1usize << log_rows;
+    let takes = [
+        ArgumentJson::uint32("output", rows),
+        ArgumentJson::uint32("values", rows),
+    ];
+    if kernel.arguments != takes {
+        return Err(format!(
+            "{name} does not take what the neighbouring rows of 2^{log_rows} rows take"
+        ));
+    }
+    Ok((
+        Wanted::Neighbour(log_rows, step),
+        format!("the rows {step} on of 2^{log_rows} rows"),
+    ))
+}
+
 impl ConstraintKernel {
     pub(super) fn new(
         address: *mut std::ffi::c_void,
@@ -190,7 +237,281 @@ pub struct Constraint<'a> {
     pub coefficients: Vec<[u32; COORDINATES]>,
 }
 
+/// A value a constraint reads, of a column where it is.
+#[derive(Clone, Copy)]
+pub struct DeviceConstraintValue<'a> {
+    /// As [`ConstraintValue::column`]: read on the device if it is there,
+    /// and sent if it is not.
+    pub column: &'a dyn Placed,
+    /// As [`ConstraintValue::offset`].
+    pub offset: isize,
+}
+
+/// One constraint of a table, with what its kernel is given, from columns
+/// where they are.
+pub struct DeviceConstraint<'a> {
+    /// As [`Constraint::structure`].
+    pub structure: &'a str,
+    /// As [`Constraint::values`].
+    pub values: Vec<DeviceConstraintValue<'a>>,
+    /// As [`Constraint::base`].
+    pub base: &'a [u32],
+    /// As [`Constraint::secure`].
+    pub secure: &'a [u32],
+    /// As [`Constraint::coefficients`].
+    pub coefficients: Vec<[u32; COORDINATES]>,
+}
+
+/// A column by where it is in the prover's memory: the same column asked
+/// for twice is one column.
+fn same(column: &dyn Placed) -> *const () {
+    std::ptr::from_ref(column).cast()
+}
+
+/// How many places of a half of `2^log_rows` rows a row `offset` on in a
+/// table of `2^table_log_size` rows is: what a kernel of neighbouring rows
+/// is for.
+fn step_of(offset: isize, table_log_size: u32, log_rows: u32) -> Option<i32> {
+    let places = offset.checked_mul(1 << log_rows.checked_sub(table_log_size + 1)?)?;
+    i32::try_from(places).ok()
+}
+
 impl KernelPack {
+    /// Whether the device evaluates a table's constraints on `2^log_rows`
+    /// rows from columns where they are:
+    /// [`KernelPack::accumulate_constraints_on_device`]. It does if it has
+    /// a kernel for each of `structures`, given with how many values and
+    /// constants of each field it reads, of a launch of no more rows than
+    /// these; and, for each of `offsets` that is another row than a row's
+    /// own, the kernel that moves a column there.
+    pub fn device_constraints<'a>(
+        &self,
+        structures: impl IntoIterator<Item = (&'a str, usize, usize, usize)>,
+        offsets: impl IntoIterator<Item = isize>,
+        table_log_size: u32,
+        log_rows: u32,
+    ) -> bool {
+        let mut any = false;
+        let kernels = structures.into_iter().all(|(name, values, base, secure)| {
+            any = true;
+            self.device_constraints.get(name).is_some_and(|kernel| {
+                kernel.log_rows <= log_rows
+                    && (kernel.values, kernel.base, kernel.secure) == (values, base, secure)
+            })
+        });
+        kernels
+            && any
+            && table_log_size < log_rows
+            && offsets.into_iter().all(|offset| {
+                offset == 0
+                    || step_of(offset, table_log_size, log_rows)
+                        .is_some_and(|step| self.device_neighbours.contains_key(&(log_rows, step)))
+            })
+    }
+
+    /// [`KernelPack::accumulate_constraints`] on the device: each of
+    /// `constraints` at each row, times its coefficient on the row's
+    /// coset, added to `accumulator`, whose four coordinates are returned
+    /// as columns left on the device.
+    ///
+    /// Each column a constraint reads is read where it is, its first rows,
+    /// and is held there for the whole of the table. A value at another
+    /// row than a row's own is of the column moved there on the device, by
+    /// the kernel for it. A launch's rows of each value are copied on the
+    /// device to where the constraint's kernel reads them, and a row's
+    /// coefficient is filled in after them: nothing is sent but a column
+    /// that was not on the device, and nothing is fetched.
+    ///
+    /// The table must be one [`KernelPack::device_constraints`] says the
+    /// device evaluates.
+    pub fn accumulate_constraints_on_device(
+        &self,
+        constraints: &[DeviceConstraint<'_>],
+        table_log_size: u32,
+        accumulator: [&dyn Placed; COORDINATES],
+    ) -> Result<[CardColumn; COORDINATES], String> {
+        let rows = accumulator[0].rows();
+        if !rows.is_power_of_two() || rows < ROWS || accumulator.iter().any(|c| c.rows() != rows) {
+            return Err(format!(
+                "constraints on {rows} rows: a power of two of them, {ROWS} at least, in each \
+                 coordinate"
+            ));
+        }
+        let log_rows = rows.ilog2();
+        if table_log_size >= log_rows {
+            return Err(format!(
+                "a table of 2^{table_log_size} rows with constraints on 2^{log_rows} on a \
+                 device: they are evaluated there on more rows than the table has"
+            ));
+        }
+        let cosets = rows >> table_log_size;
+        let mut kernels = Vec::with_capacity(constraints.len());
+        for constraint in constraints {
+            let name = constraint.structure;
+            let Some(kernel) = self.device_constraints.get(name) else {
+                return Err(format!(
+                    "the device has no kernel for the constraint {name}"
+                ));
+            };
+            if constraint.values.len() != kernel.values
+                || constraint.base.len() != kernel.base
+                || constraint.secure.len() != COORDINATES * kernel.secure
+                || constraint.coefficients.len() != cosets
+            {
+                return Err(format!(
+                    "the constraint {name} is not given what its kernel reads"
+                ));
+            }
+            if constraint.values.iter().any(|v| v.column.rows() < rows) {
+                return Err(format!(
+                    "a column of the constraint {name} is shorter than the {rows} rows"
+                ));
+            }
+            kernels.push(kernel);
+        }
+        let Some(log_block) = kernels.first().map(|kernel| kernel.log_rows) else {
+            return Err("a table of no constraints is not evaluated on a device".into());
+        };
+        if kernels.iter().any(|kernel| kernel.log_rows != log_block) || log_block > log_rows {
+            return Err(format!(
+                "the device's constraints are of launches of two sizes, or of more than the \
+                 {rows} rows"
+            ));
+        }
+        let block = 1usize << log_block;
+        let most = kernels
+            .iter()
+            .map(|kernel| kernel.values)
+            .max()
+            .unwrap_or(0);
+
+        // Each column once, where it is, for the whole of the table; and
+        // the accumulator's four.
+        let mut columns: Vec<(*const (), &dyn Placed)> = Vec::new();
+        for value in constraints.iter().flat_map(|one| &one.values) {
+            if !columns
+                .iter()
+                .any(|(known, _)| *known == same(value.column))
+            {
+                columns.push((same(value.column), value.column));
+            }
+        }
+        let places: Vec<_> = columns
+            .iter()
+            .map(|(_, column)| column.place(Layout::Held))
+            .collect();
+        let before = accumulator.map(|column| column.place(Layout::Held));
+        let card = cuda::device()?;
+        let session = &mut card.session()?;
+        let mut held = Held::default();
+        resident::make_room(session, 4 * COORDINATES * rows)?;
+        let mut there = Vec::with_capacity(places.len());
+        for place in &places {
+            there.push(held.there(session, place, rows)?);
+        }
+        let mut sums_before = [0; COORDINATES];
+        let mut made = [0; COORDINATES];
+        for ((before, sums_before), made) in before.iter().zip(&mut sums_before).zip(&mut made) {
+            *sums_before = held.there(session, before, rows)?;
+            *made = held.take(session, rows)?;
+        }
+        let at = |column: &dyn Placed| {
+            let which = columns
+                .iter()
+                .position(|(known, _)| *known == same(column))
+                .expect("every column was placed above");
+            there[which]
+        };
+        // Each column that is read at another row, moved there once.
+        let mut moved: Vec<((*const (), isize), cuda::Address)> = Vec::new();
+        for value in constraints.iter().flat_map(|one| &one.values) {
+            let key = (same(value.column), value.offset);
+            if value.offset == 0 || moved.iter().any(|(known, _)| *known == key) {
+                continue;
+            }
+            let kernel = step_of(value.offset, table_log_size, log_rows)
+                .and_then(|step| self.device_neighbours.get(&(log_rows, step)))
+                .ok_or_else(|| {
+                    format!(
+                        "the device has no kernel for the rows {} on of a table of \
+                         2^{table_log_size} rows on 2^{log_rows}",
+                        value.offset
+                    )
+                })?;
+            let into = held.take(session, rows)?;
+            session.launch(kernel, &[held.at(into, 0), at(value.column)])?;
+            moved.push((key, held.at(into, 0)));
+        }
+        // Each constraint's constants, sent once.
+        let mut constants = Vec::with_capacity(constraints.len());
+        for constraint in constraints {
+            let mut of_one = [None, None];
+            for (which, words) in [constraint.secure, constraint.base].into_iter().enumerate() {
+                if !words.is_empty() {
+                    of_one[which] = Some(held.sent(session, words)?);
+                }
+            }
+            constants.push(of_one);
+        }
+        // Two places for a launch's rows of the accumulator, written in
+        // turn, and one for the values a kernel reads.
+        let turn = [
+            held.take(session, COORDINATES * block)?,
+            held.take(session, COORDINATES * block)?,
+        ];
+        let gathered = held.take(session, (most + COORDINATES) * block)?;
+        let into = made.map(|which| held.at(which, 0));
+        // The rows of a coset that lie in a launch's rows: all of them, or
+        // the coset's whole run.
+        let run = block.min(1 << table_log_size);
+        for first in (0..rows).step_by(block) {
+            for (c, before) in sums_before.into_iter().enumerate() {
+                session.copy(held.at(turn[0], c * block), further(before, first), block)?;
+            }
+            let mut sums = 0;
+            for ((constraint, kernel), of_one) in constraints.iter().zip(&kernels).zip(&constants) {
+                for (slot, value) in constraint.values.iter().enumerate() {
+                    let from = if value.offset == 0 {
+                        at(value.column)
+                    } else {
+                        let key = (same(value.column), value.offset);
+                        let found = moved.iter().find(|(known, _)| *known == key);
+                        found.expect("every such column was moved above").1
+                    };
+                    session.copy(held.at(gathered, slot * block), further(from, first), block)?;
+                }
+                // After its values, the four coordinates of each row's
+                // coefficient: its coset's.
+                let after = constraint.values.len();
+                for c in 0..COORDINATES {
+                    for within in (0..block).step_by(run) {
+                        let coset = (first + within) >> table_log_size;
+                        session.fill(
+                            held.at(gathered, (after + c) * block + within),
+                            constraint.coefficients[coset][c],
+                            run,
+                        )?;
+                    }
+                }
+                let mut inputs = vec![held.at(turn[sums], 0), held.at(gathered, 0)];
+                inputs.extend(of_one.iter().flatten().map(|which| held.at(*which, 0)));
+                kernel
+                    .kernel
+                    .launch(session, held.at(turn[1 - sums], 0), &inputs)?;
+                sums = 1 - sums;
+            }
+            spread(session, into, held.at(turn[sums], 0), first, block)?;
+        }
+        let kept = keep_four(session, &mut held, made);
+        drop(held);
+        resident::settle(session)?;
+        self.constraint_rows
+            .fetch_add((rows * constraints.len()) as u64, Ordering::Relaxed);
+        self.device_tables[0].fetch_add(1, Ordering::Relaxed);
+        self.device_done(true, rows * constraints.len())?;
+        Ok(kept)
+    }
+
     /// Whether the pack has a kernel for the constraint of this structure
     /// that reads this many values and constants.
     pub fn has_constraint(

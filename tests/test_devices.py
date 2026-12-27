@@ -166,10 +166,40 @@ def test_a_devices_pack_has_no_size_it_was_not_asked_for():
             kernels.render_device_pack((), "CUDA", "sm_80", None, most)
     with pytest.raises(ValueError, match="a device's pack is for"):
         kernels.render_device_pack((), "CPU")
-    # Unasked, a device's pack begins at the FFT of 2^20 values: one for
+    # Unasked, a device's pack begins at the FFT of 2^16 values: one for
     # smaller columns alone would be empty, and is not written.
     with pytest.raises(ValueError, match="would have no kernel"):
-        kernels.render_device_pack((), "CUDA", "sm_80", None, 19)
+        kernels.render_device_pack((), "CUDA", "sm_80", None, 15)
+    # A lift is by a ratio below its rows, of rows of one word or of eight,
+    # and it and the hashing of pairs are a device's alone.
+    assert kernels.lift_log_ratios(12) == tuple(range(1, 12))
+    for refused in ((12, 12, 1), (12, 0, 1), (12, 3, 4), (13, 3, 1)):
+        with pytest.raises(ValueError, match="no lift"):
+            kernels.render_lift(*refused, "CUDA", "sm_80")
+    with pytest.raises(ValueError, match="no lift"):
+        kernels.render_lift(12, 3, 1, "CPU")
+    for device, log_rows in (("CPU", 12), ("CUDA", 13)):
+        with pytest.raises(ValueError, match="no hashing of"):
+            kernels.render_blake2s_compress_pairs(log_rows, device, "sm_80")
+        # Nor is a point's weights, or the sum of a column times them in
+        # parts: they read what is left on a device.
+        with pytest.raises(ValueError, match="no weights of"):
+            kernels.render_barycentric_weights(log_rows, device, "sm_80")
+        with pytest.raises(ValueError, match="no sum in parts of"):
+            kernels.render_inner_product_parts(log_rows, device, "sm_80")
+    # A column's neighbouring rows are a row back or a row on, of 2^6 rows
+    # and more; and they and the pick of words are a device's alone.
+    for refused in ((5, 1), (27, 1), (8, 0), (8, 2)):
+        with pytest.raises(ValueError, match="no neighbouring rows"):
+            kernels.render_neighbour(*refused, "CUDA", "sm_80")
+    with pytest.raises(ValueError, match="no neighbouring rows"):
+        kernels.render_neighbour(8, 1, "CPU")
+    with pytest.raises(ValueError, match="no pick of words"):
+        kernels.render_pick("CPU")
+    # A sum is in parts of 2^8 rows, and in sixteen at the fewest.
+    assert [kernels.inner_product_parts_of(log_rows) for log_rows in kernels.DEVICE_LOG_ROWS] == [
+        16, 16, 16, 256, 4096,
+    ]  # fmt: skip
     # The CPU has no kernels of a device's sizes, and a device none of the
     # CPU's alone.
     with pytest.raises(ValueError, match="no fold of 2\\^16 rows"):
@@ -208,6 +238,9 @@ def test_a_devices_pack_is_beside_the_cpus_and_changes_none_of_it(tmp_path, nvrt
         by_operation.setdefault(record["operation"], []).append(record)
     assert {name: len(found) for name, found in by_operation.items()} == {
         "blake2s_compress": 1,
+        "blake2s_compress_pairs": 1,
+        # By each ratio below the rows, of a column's rows and of a hash's.
+        "lift": 22,
         "evaluate_layer": 12,
         "interpolate_layer": 12,
         "scale": 1,
@@ -215,10 +248,26 @@ def test_a_devices_pack_is_beside_the_cpus_and_changes_none_of_it(tmp_path, nvrt
         "combine_quotients": 1,
         "fold_line": 1,
         "fold_circle_into_line": 1,
+        "barycentric_weights": 1,
+        "inner_product_parts": 1,
         "lookup_fractions": 2,
+        # A table's constraints are evaluated on twice its rows, and a
+        # column is moved there by a row back and by a row on.
+        "neighbour": 2,
+        "pick": 1,
         "constraint": 2,
     }
-    assert {record["log_size"] for record in records} == {12}
+    assert {record["log_size"] for record in records} == {12, 13, 0}
+    assert {record["log_size"] for record in by_operation["neighbour"]} == {13}
+    assert sorted(record["step"] for record in by_operation["neighbour"]) == [-1, 1]
+    assert all("step" not in record for record in records if record["operation"] != "neighbour")
+    # The pick of words is of no number of rows: sixteen values, each from a
+    # buffer of one.
+    (pick,) = by_operation["pick"]
+    assert pick["log_size"] == 0
+    assert sorted((argument["role"], argument["size"]) for argument in pick["arguments"]) == sorted(
+        [("output", 16)] + [(f"word_{word}", 1) for word in range(16)]
+    )
     assert {record["structure"] for record in by_operation["constraint"]} == {
         kernels.structure_name(text) for text in texts
     }
@@ -237,8 +286,46 @@ def test_a_devices_pack_is_beside_the_cpus_and_changes_none_of_it(tmp_path, nvrt
         assert record["arguments"][0]["role"] == "output"
         at += length
     assert at == len(images)
+    # A lift says its ratio and the words of a row by its two buffers.
+    lifts = {
+        (record["arguments"][0]["size"] >> 12, record["arguments"][0]["size"] // record["arguments"][1]["size"])
+        for record in by_operation["lift"]
+    }
+    assert lifts == {(width, 1 << ratio) for width in (1, 8) for ratio in range(1, 12)}
+    assert all(len(record["arguments"]) == 2 for record in by_operation["lift"])
+    # The hashing of pairs reads a row's sixteen words together.
+    (pairs,) = by_operation["blake2s_compress_pairs"]
+    assert sorted((argument["role"], argument["size"]) for argument in pairs["arguments"]) == [
+        ("output", 8 << 12),
+        ("pairs", 16 << 12),
+        ("parameters", 2),
+        ("state", 8 << 12),
+    ]
+    # A point's weights are four words a row, from the domain's points and
+    # twelve constants; a sum in parts takes them as they were written, and
+    # writes a part's four words for each 256 rows.
+    (weights,) = by_operation["barycentric_weights"]
+    assert sorted((argument["role"], argument["size"]) for argument in weights["arguments"]) == [
+        ("constants", 12),
+        ("output", 4 << 12),
+        ("x", 1 << 12),
+        ("y", 1 << 12),
+    ]
+    (parts,) = by_operation["inner_product_parts"]
+    assert [(argument["role"], argument["size"]) for argument in parts["arguments"]] == [
+        ("output", 4 * 16),
+        ("values", 1 << 12),
+        ("weights", 4 << 12),
+    ]
     # A kernel of rows is a thread to a row, a warp of them together.
-    for name in ("fold_line", "combine_quotients", "blake2s_compress", "constraint"):
+    for name in (
+        "fold_line",
+        "combine_quotients",
+        "barycentric_weights",
+        "blake2s_compress",
+        "blake2s_compress_pairs",
+        "constraint",
+    ):
         for record in by_operation[name]:
             threads = np.prod(record["global"]) * np.prod(record["local"])
             assert threads == 1 << 12, (name, record["global"], record["local"])
@@ -247,9 +334,11 @@ def test_a_devices_pack_is_beside_the_cpus_and_changes_none_of_it(tmp_path, nvrt
     kernels.render_device_pack.cache_clear()
     again, manifest_again = kernels.render_device_pack(tuple(texts), "CUDA", nvrtc, 12, 12)
     assert again == images and manifest_again == (beside / kernels.MANIFEST_FILE).read_text()
-    # Unasked, a device's pack is what a device is quicker at with the
-    # columns in the prover's memory: the FFT of large columns.
-    assert kernels.DEVICE_MIN_FFT_LOG_SIZE == 20
+    # Unasked, a device's pack is what reads a column where it lies on a
+    # device: the FFT of columns that are then left there, their hashing,
+    # and what follows a commitment.
+    assert kernels.DEVICE_MIN_FFT_LOG_SIZE == 16
+    assert kernels.DEVICE_HASH_LOG_ROWS == (16, 20)
 
 
 def altered_images(beside, into, operation):
@@ -259,7 +348,7 @@ def altered_images(beside, into, operation):
     into.mkdir()
     manifest = (beside / kernels.MANIFEST_FILE).read_text()
     images = bytearray((beside / kernels.IMAGE_FILE).read_bytes())
-    right = b"1779033703" if operation == "blake2s_compress" else b"2147483647"
+    right = b"1779033703" if operation.startswith("blake2s_compress") else b"2147483647"
     wrong = right[:-1] + bytes([right[-1] - 1])
     changed = 0
     for record in json.loads(manifest)["kernels"]:
@@ -300,8 +389,9 @@ def test_a_proof_made_on_a_card_is_the_same_bytes_and_is_the_cards(card_prover, 
         proof = st.prove(description, witness, where / "model", where / "run", prover=prover, **how)
         made[name] = (commitment.read_text(), proof.read_bytes())
     assert made["card"] == made["simd"]
-    # Setup wrote the card's pack beside the CPU's: what a card is quicker
-    # at, which for this model's small columns is nothing.
+    # Setup wrote the card's pack beside the CPU's: what reads a column
+    # where it lies on a card, which for this model's small columns is
+    # nothing.
     pack = tmp_path / "card" / "model" / "kernels"
     beside = pack / "cuda"
     unasked = json.loads((beside / kernels.MANIFEST_FILE).read_text())
@@ -310,8 +400,27 @@ def test_a_proof_made_on_a_card_is_the_same_bytes_and_is_the_cards(card_prover, 
         "evaluate_layer",
         "interpolate_layer",
         "scale",
+        "blake2s_compress",
+        "blake2s_compress_pairs",
+        "lift",
+        "accumulate_numerators",
+        "combine_quotients",
+        "fold_line",
+        "fold_circle_into_line",
+        "barycentric_weights",
+        "inner_product_parts",
+        "lookup_fractions",
+        "neighbour",
+        "pick",
+        "constraint",
     }
-    assert min(record["log_size"] for record in unasked["kernels"]) == kernels.DEVICE_MIN_FFT_LOG_SIZE
+    assert min(
+        record["log_size"] for record in unasked["kernels"] if record["operation"] != "pick"
+    ) == kernels.DEVICE_MIN_FFT_LOG_SIZE
+    # The model's own constraints are among them, a launch of 2^16 rows.
+    assert {
+        record["log_size"] for record in unasked["kernels"] if record["operation"] == "constraint"
+    } == {kernels.DEVICE_CONSTRAINT_LOG_ROWS}
     # The CPU's pack alone is not a card's: a model set up for the CPU is
     # refused the card, and proved on the CPU as before.
     st.setup(description, tmp_path / "cpu" / "model", parameters="insecure-test", prover=prover,
@@ -343,7 +452,16 @@ def test_a_proof_made_on_a_card_is_the_same_bytes_and_is_the_cards(card_prover, 
 
     # One operation's images made wrong, the card's pack named to the prover
     # in place of the right one.
-    for operation in ("blake2s_compress", "evaluate_layer", "fold_line", "constraint"):
+    for operation in (
+        "blake2s_compress",
+        "blake2s_compress_pairs",
+        "evaluate_layer",
+        "fold_line",
+        "barycentric_weights",
+        "inner_product_parts",
+        "lookup_fractions",
+        "constraint",
+    ):
         wrong = altered_images(beside, tmp_path / f"wrong-{operation}", operation)
         monkeypatch.setenv("TINYSTARK_BACKEND", "tinygrad")
         monkeypatch.setenv("TINYSTARK_KERNEL_PACK", str(pack))

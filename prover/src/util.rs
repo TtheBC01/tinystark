@@ -320,12 +320,12 @@ pub mod trace {
         )
     }
 
-    /// An evaluation as the backend `B` holds it. Every backend this prover
-    /// takes holds a column as the SIMD backend does, so the column is moved
-    /// and nothing is copied.
+    /// An evaluation as the backend `B` holds it. A backend takes a column
+    /// built here as one of its own, so the column is moved and nothing is
+    /// copied.
     pub fn on<B: crate::backend::ProverBackend>(
         eval: Evaluation,
     ) -> CircleEvaluation<B, BaseField, BitReversedOrder> {
-        CircleEvaluation::new(eval.domain, eval.values)
+        B::evaluation(eval)
     }
 }

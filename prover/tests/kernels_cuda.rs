@@ -29,9 +29,10 @@ use stwo::core::fields::m31::P;
 
 use stwo::core::vcs::blake2_hash::Blake2sHasher;
 use tinystark_prover::kernels::{
-    Constraint, ConstraintValue, Evaluation, Fold, Interpolation, KernelPack, LookupEntry,
-    LookupValue, Multiplicity, QuotientTerm, DEVICE_PACK_VARIABLE, DEVICE_VARIABLE,
-    LOOKUP_ELEMENTS, QUOTIENT_CONSTANTS,
+    CardColumn, Constraint, ConstraintValue, DeviceConstraint, DeviceConstraintValue,
+    DeviceEvaluation, DeviceQuotientTerm, Evaluation, Fold, Interpolation, KernelPack, Layout,
+    LookupEntry, LookupValue, Multiplicity, Place, Placed, QuotientTerm, DEVICE_PACK_VARIABLE,
+    DEVICE_VARIABLE, LOOKUP_ELEMENTS, QUOTIENT_CONSTANTS, WEIGHT_CONSTANTS,
 };
 
 type Four = [Vec<u32>; 4];
@@ -250,6 +251,8 @@ fn a_devices_hashes_are_the_cpus() {
         (vec![(16, 5), (17, 33)], 17),
         (vec![(4, 1), (18, 17)], 20),
         (vec![(20, 18)], 20),
+        // The largest launch of a layer's hashing, of 2^20 pairs.
+        (vec![(21, 2)], 21),
     ] {
         let held: Vec<Vec<u32>> = sizes
             .iter()
@@ -275,8 +278,617 @@ fn a_devices_hashes_are_the_cpus() {
     }
 }
 
+/// A column that a device evaluated and left there, with the same values
+/// in the prover's memory: read on the device for as long as it is there.
+struct OnDevice {
+    there: CardColumn,
+    here: Vec<u32>,
+}
+
+impl Placed for OnDevice {
+    fn rows(&self) -> usize {
+        self.here.len()
+    }
+
+    fn place(&self, _layout: Layout) -> Place<'_> {
+        match self.there.pin().unwrap() {
+            Some(pinned) => Place::Card(pinned),
+            None => Place::Host(&self.here),
+        }
+    }
+}
+
+/// Columns of `2^log_size` values that `device` left on itself: the
+/// evaluations of polynomials of as many random coefficients.
+fn on_device(device: &KernelPack, rng: &mut Lcg, log_size: u32, count: usize) -> Vec<OnDevice> {
+    let twiddles = line(rng, log_size);
+    let held: Vec<Vec<u32>> = (0..count).map(|_| column(rng, 1 << log_size)).collect();
+    let held: Vec<&[u32]> = held.iter().map(Vec::as_slice).collect();
+    let asked: Vec<DeviceEvaluation<'_>> = held
+        .iter()
+        .map(|coefficients| DeviceEvaluation {
+            coefficients,
+            domain_log_size: log_size,
+            line: twiddles.iter().map(Vec::as_slice).collect(),
+        })
+        .collect();
+    let made = device.evaluate_on_device(&asked, 4).unwrap();
+    made.into_iter()
+        .map(|there| {
+            let here = there.to_host(4).unwrap();
+            let here = here.as_slice().iter().map(|value| value.0).collect();
+            OnDevice { there, here }
+        })
+        .collect()
+}
+
+/// The device's pack without the kernels of `operations`, beside the
+/// CPU's: as a pack written before a device had them.
+fn device_without(name: &str, operations: &[&str]) -> KernelPack {
+    let dir = changed_device(
+        name,
+        |text| {
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|line| {
+                    let of = |operation: &&str| {
+                        line.contains(&format!("\"operation\": \"{operation}\""))
+                    };
+                    !operations.iter().any(of)
+                })
+                .collect();
+            assert!(kept.len() < text.lines().count());
+            kept.join("\n") + "\n"
+        },
+        |images| images,
+        false,
+    );
+    let mut pack = cpu_pack();
+    pack.attach_device(&dir).unwrap();
+    pack
+}
+
+#[test]
+fn columns_on_a_device_are_hashed_there_as_the_cpu_hashes_them() {
+    let test = "columns_on_a_device_are_hashed_there_as_the_cpu_hashes_them";
+    let Some((device, cpu)) = packs(test) else {
+        return;
+    };
+    // A device's pack as it is, and as one that lacks the lifts, the
+    // hashing of a layer from the one below, both, or the compression: a
+    // column on the device is then lifted here, a layer is sent, or the
+    // column is fetched a block at a time, and the hashes are the same.
+    let lacking: [&[&str]; 4] = [
+        &["lift"],
+        &["blake2s_compress_pairs"],
+        &["lift", "blake2s_compress_pairs"],
+        &["blake2s_compress"],
+    ];
+    let mut devices = vec![("whole".to_owned(), device)];
+    for operations in lacking {
+        let name = format!("without-{}", operations.join("-"));
+        devices.push((name.clone(), device_without(&name, operations)));
+    }
+    let mut rng = Lcg(87);
+    // The sizes of a tree's columns that are on the device, how many of
+    // each, and the tree's leaves, as powers of two; with columns of 2 and
+    // of 2^4 values in the prover's memory before them. Between them: a
+    // compression's sixteen of several sizes; rows that take more than one
+    // launch, and launches of more than one size; a column lifted by more
+    // than a launch's rows; and a tree taller than its columns.
+    let shapes: [(&[(u32, usize)], u32); 6] = [
+        // More rows than the largest launch has, from the columns to the
+        // leaves and the layer above them.
+        (&[(20, 16), (21, 2)], 22),
+        (&[(5, 3), (9, 7), (12, 20)], 12),
+        (&[(8, 30), (13, 5), (17, 3)], 17),
+        (&[(12, 1), (16, 2), (18, 3)], 18),
+        (&[(5, 2), (10, 2)], 21),
+        (&[(16, 17)], 20),
+    ];
+    for (name, device) in &devices {
+        for (sizes, lifting) in shapes {
+            let there: Vec<OnDevice> = sizes
+                .iter()
+                .flat_map(|&(log_size, count)| on_device(device, &mut rng, log_size, count))
+                .collect();
+            let here = [column(&mut rng, 2), column(&mut rng, 16)];
+            let here: Vec<&[u32]> = here.iter().map(Vec::as_slice).collect();
+            let mut placed: Vec<&dyn Placed> = here.iter().map(|column| column as _).collect();
+            placed.extend(there.iter().map(|column| column as &dyn Placed));
+            let mut values = here.clone();
+            values.extend(there.iter().map(|column| column.here.as_slice()));
+
+            let before = device.device_traffic();
+            let (ours, mut on) = device.blake2s_leaves_of(&placed, lifting, 16).unwrap();
+            let sent = device.device_traffic().1 - before.1;
+            let theirs = cpu.blake2s_leaves(&values, lifting, 16).unwrap();
+            assert!(ours == theirs, "{name}: leaves of {sizes:?}");
+            if name == "whole" {
+                // Nothing of the columns that are on the device was sent:
+                // the two in the prover's memory, and a launch's
+                // parameters. Other tests use the card too, so this is of
+                // the run of the test alone that says it.
+                let on_device: usize = there.iter().map(|column| 4 * column.here.len()).sum();
+                eprintln!("{name}: sent {sent} bytes to hash {on_device} that were there");
+            }
+            // The layers above: each from the one below where a device left
+            // it, down to one it has no kernel for.
+            let mut layer = ours;
+            while layer.len() > 2 {
+                let (next, kept) = device
+                    .blake2s_next_layer_of(&layer, on.as_ref(), 16)
+                    .unwrap();
+                assert!(
+                    next == cpu.blake2s_next_layer(&layer, 16).unwrap(),
+                    "{name}: the layer of {} hashes of {sizes:?}",
+                    next.len()
+                );
+                (layer, on) = (next, kept);
+            }
+        }
+    }
+}
+
 /// The twiddles of a domain of `2^log_size` points, in their form: a slice
 /// for each layer from 1 up, halving, each value doubled.
+/// A column of `len` values that `device` was sent and keeps, with the
+/// same values in the prover's memory.
+fn kept(device: &KernelPack, rng: &mut Lcg, len: usize) -> OnDevice {
+    let here = column(rng, len);
+    let there = device.keep_on_device(&here).unwrap();
+    OnDevice { there, here }
+}
+
+/// The four coordinates a driver left on the device, fetched.
+fn fetched(made: [CardColumn; 4]) -> Four {
+    made.map(|there| {
+        let here = there.to_host(4).unwrap();
+        here.as_slice().iter().map(|value| value.0).collect()
+    })
+}
+
+/// Where row `index` of a column `2^log_ratio` times larger is in the
+/// column itself: the proof library's lifting.
+fn lifted(index: usize, log_ratio: u32) -> usize {
+    ((index >> (log_ratio + 1)) << 1) | (index & 1)
+}
+
+/// A column of the extension field with some coordinates on the device and
+/// some in the prover's memory, as what is read where it is and what is
+/// sent: the coordinates, and each as a driver takes it.
+struct Mixed {
+    there: Vec<OnDevice>,
+    here: Vec<Vec<u32>>,
+}
+
+impl Mixed {
+    /// Coordinates 0 and 2 on the device, 1 and 3 in the prover's memory.
+    fn new(device: &KernelPack, rng: &mut Lcg, len: usize) -> Self {
+        Self {
+            there: (0..2).map(|_| kept(device, rng, len)).collect(),
+            here: (0..2).map(|_| column(rng, len)).collect(),
+        }
+    }
+
+    fn slices(&self) -> [&[u32]; 4] {
+        [
+            &self.there[0].here,
+            &self.here[0],
+            &self.there[1].here,
+            &self.here[1],
+        ]
+    }
+}
+
+/// The four coordinates of `mixed`, each where it is, for a driver.
+macro_rules! placed {
+    ($mixed:expr, $slices:ident) => {{
+        $slices = [$mixed.here[0].as_slice(), $mixed.here[1].as_slice()];
+        let placed: [&dyn Placed; 4] =
+            [&$mixed.there[0], &$slices[0], &$mixed.there[1], &$slices[1]];
+        placed
+    }};
+}
+
+#[test]
+fn what_follows_a_commitment_is_the_cpus_from_columns_where_they_are() {
+    let test = "what_follows_a_commitment_is_the_cpus_from_columns_where_they_are";
+    let Some((device, cpu)) = packs(test) else {
+        return;
+    };
+    // The same pack without the device's lifts, as one written before a
+    // device had them: a column is then lifted in the prover's memory.
+    let without = device_without("opening-without-lifts", &["lift"]);
+    let mut rng = Lcg(91);
+    // One launch's rows, and several launches', of two sizes of kernel.
+    for log_rows in [12u32, 13, 16, 17] {
+        let rows = 1usize << log_rows;
+        assert!(device.device_numerators(rows) && device.device_quotients(rows));
+
+        // The folds.
+        for kind in [Fold::Line, Fold::CircleIntoLine] {
+            assert!(device.device_folds(kind, rows));
+            let values = Mixed::new(&device, &mut rng, 2 * rows);
+            let per = if kind == Fold::Line { rows } else { rows / 2 };
+            let twiddles: Vec<u32> = rng.column(per).iter().map(|t| 2 * t).collect();
+            let alpha: [u32; 4] = std::array::from_fn(|_| rng.element());
+            let mut theirs = unwritten(rows);
+            cpu.fold(
+                kind,
+                values.slices(),
+                &twiddles,
+                alpha,
+                muts(&mut theirs),
+                16,
+            )
+            .unwrap();
+            let slices;
+            let made = device
+                .fold_on_device(kind, placed!(values, slices), &twiddles, alpha)
+                .unwrap();
+            assert!(fetched(made) == theirs, "{kind:?} into 2^{log_rows} rows");
+            // Twiddles of another fold's number are refused.
+            let slices;
+            let refused = device
+                .fold_on_device(kind, placed!(values, slices), &twiddles[1..], alpha)
+                .unwrap_err();
+            assert!(refused.contains("twiddles"), "{refused}");
+        }
+
+        // A sample point's numerators: sixteens, fours and ones of columns,
+        // some on the device and some sent, some longer than the rows that
+        // are summed over, as a column is on its larger domain.
+        let there: Vec<OnDevice> = (0..23)
+            .map(|index| kept(&device, &mut rng, rows << (index % 3)))
+            .collect();
+        let here: Vec<Vec<u32>> = (0..14).map(|_| column(&mut rng, rows)).collect();
+        let here: Vec<&[u32]> = here.iter().map(Vec::as_slice).collect();
+        let mut columns: Vec<&dyn Placed> = Vec::new();
+        let mut slices: Vec<&[u32]> = Vec::new();
+        for index in 0..there.len().max(here.len()) {
+            if let Some(there) = there.get(index) {
+                columns.push(there);
+                slices.push(&there.here);
+            }
+            if let Some(here) = here.get(index) {
+                columns.push(here);
+                slices.push(here);
+            }
+        }
+        assert_eq!(columns.len(), 37);
+        let coefficients: Vec<[u32; 4]> = (0..columns.len())
+            .map(|_| std::array::from_fn(|_| rng.element()))
+            .collect();
+        let start: [u32; 4] = std::array::from_fn(|_| rng.element());
+        let mut theirs = unwritten(rows);
+        cpu.accumulate_numerators(&slices, &coefficients, start, muts(&mut theirs), 16)
+            .unwrap();
+        let did = worked(&device, || {
+            let made = device
+                .accumulate_numerators_on_device(&columns, &coefficients, start, rows)
+                .unwrap();
+            assert!(fetched(made) == theirs, "numerators over 2^{log_rows} rows");
+        });
+        assert!(did >= (rows * columns.len()) as u64);
+        // Of no columns, every row's sum is what it starts from.
+        let made = device
+            .accumulate_numerators_on_device(&[], &[], start, rows)
+            .unwrap();
+        let from_nothing = fetched(made);
+        for (coordinate, start) in from_nothing.iter().zip(start) {
+            assert!(coordinate.iter().all(|value| *value == start));
+        }
+
+        // A smaller column lifted and added to a larger: of the same rows,
+        // of half, of an eighth, and of two rows. With the device's lifts,
+        // and by a pack that has none.
+        for log_ratio in [0, 1, 3, log_rows - 1] {
+            let smaller = Mixed::new(&device, &mut rng, rows >> log_ratio);
+            let larger = Mixed::new(&device, &mut rng, rows);
+            let (small, large) = (smaller.slices(), larger.slices());
+            let want: Four = std::array::from_fn(|c| {
+                (0..rows)
+                    .map(|row| {
+                        let sum =
+                            u64::from(large[c][row]) + u64::from(small[c][lifted(row, log_ratio)]);
+                        (sum % u64::from(P)) as u32
+                    })
+                    .collect()
+            });
+            for (pack, said) in [(&device, "its lifts"), (&without, "no lifts")] {
+                let (of_small, of_large);
+                let made = pack
+                    .lift_and_accumulate_on_device(
+                        placed!(smaller, of_small),
+                        placed!(larger, of_large),
+                    )
+                    .unwrap();
+                assert!(
+                    fetched(made) == want,
+                    "2^{log_rows} rows, lifted by 2^{log_ratio}, with {said}"
+                );
+            }
+        }
+
+        // The quotient: three sample points, one of the quotient's own
+        // rows and two lifted from fewer; the domain's points on the
+        // device, of which the first rows are read.
+        let held: Vec<Mixed> = [0u32, 1, 3]
+            .into_iter()
+            .map(|log_ratio| Mixed::new(&device, &mut rng, rows >> log_ratio))
+            .collect();
+        let constants: Vec<[u32; QUOTIENT_CONSTANTS]> = (0..held.len())
+            .map(|_| std::array::from_fn(|_| rng.element()))
+            .collect();
+        let (x, y) = (
+            kept(&device, &mut rng, 4 * rows),
+            kept(&device, &mut rng, 4 * rows),
+        );
+        let terms: Vec<QuotientTerm<'_>> = held
+            .iter()
+            .zip(&constants)
+            .map(|(numerators, constants)| QuotientTerm {
+                numerators: numerators.slices(),
+                constants: *constants,
+            })
+            .collect();
+        let mut theirs = unwritten(rows);
+        cpu.combine_quotients(
+            &terms,
+            &x.here[..rows],
+            &y.here[..rows],
+            muts(&mut theirs),
+            16,
+        )
+        .unwrap();
+        let (first, second, third);
+        let terms = [
+            DeviceQuotientTerm {
+                numerators: placed!(held[0], first),
+                constants: constants[0],
+            },
+            DeviceQuotientTerm {
+                numerators: placed!(held[1], second),
+                constants: constants[1],
+            },
+            DeviceQuotientTerm {
+                numerators: placed!(held[2], third),
+                constants: constants[2],
+            },
+        ];
+        for (pack, said) in [(&device, "its lifts"), (&without, "no lifts")] {
+            let made = pack
+                .combine_quotients_on_device(&terms, &x, &y, rows)
+                .unwrap();
+            assert!(
+                fetched(made) == theirs,
+                "quotients of 2^{log_rows} rows, with {said}"
+            );
+        }
+        // The domain's points in the prover's memory are sent, and it is
+        // the same quotient; of no sample point, it is nothing.
+        let (xs, ys) = (x.here.as_slice(), y.here.as_slice());
+        let made = device
+            .combine_quotients_on_device(&terms, &xs, &ys, rows)
+            .unwrap();
+        assert!(fetched(made) == theirs);
+        let made = device
+            .combine_quotients_on_device(&[], &x, &y, rows)
+            .unwrap();
+        assert!(fetched(made).iter().flatten().all(|value| *value == 0));
+    }
+}
+
+#[test]
+fn a_devices_weights_and_sums_in_parts_are_refused_unless_they_are_what_they_say() {
+    let test = "a_devices_weights_and_sums_in_parts_are_refused_unless_they_are_what_they_say";
+    if packs(test).is_none() {
+        return;
+    }
+    let untouched = |images: Vec<u8>| images;
+    fn sized(role: &str, size: usize) -> String {
+        format!("{{\"role\": \"{role}\", \"dtype\": \"uint32\", \"size\": {size}}}")
+    }
+    assert_eq!(WEIGHT_CONSTANTS, 12);
+    // A point's weights at 2^8 rows: 1024 words from the two coordinates
+    // of 256 points and twelve constants.
+    let weights = "\"tinystark_barycentric_weights_8\"";
+    let takes = "does not take what a point's weights of 2^8 rows take";
+    let cases: Vec<(&str, OfLine, &str)> = vec![
+        (
+            "weights-written-short",
+            Box::new(|line| line.replace(&sized("output", 1024), &sized("output", 512))),
+            takes,
+        ),
+        (
+            "weights-of-half-a-domain",
+            Box::new(|line| line.replace(&sized("x", 256), &sized("x", 128))),
+            takes,
+        ),
+        (
+            "weights-of-a-quotients-constants",
+            Box::new(|line| line.replace(&sized("constants", 12), &sized("constants", 10))),
+            takes,
+        ),
+        (
+            "weights-of-one-coordinate",
+            Box::new(|line| line.replace(&sized("y", 256), &sized("x", 256))),
+            takes,
+        ),
+        (
+            "weights-of-another",
+            Box::new(|line| line.replace(&sized("y", 256), &sized("twiddles", 256))),
+            takes,
+        ),
+        (
+            "weights-and-more",
+            Box::new(|line| {
+                let y = sized("y", 256);
+                line.replace(&y, &format!("{y}, {}", sized("carry", 4)))
+            }),
+            takes,
+        ),
+        (
+            "weights-of-a-layer",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 8, \"layer\": 1,")),
+            "no point's weights of 2^8 rows",
+        ),
+        (
+            "weights-of-few",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 3,")),
+            "no point's weights of 2^3 rows",
+        ),
+        (
+            "weights-of-many",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 23,")),
+            "no point's weights of 2^23 rows",
+        ),
+        (
+            "weights-twice",
+            Box::new(|line| {
+                let again = line.replace("barycentric_weights_8", "barycentric_weights_8_again");
+                format!("{line}\n{again}")
+            }),
+            "two kernels for a point's weights of 2^8 rows",
+        ),
+    ];
+    for (name, edit, says) in cases {
+        let dir = changed_device(
+            name,
+            |text| line_changed(&text, weights, edit),
+            untouched,
+            false,
+        );
+        let refusal = refused(&dir);
+        assert!(refusal.contains(says), "{name}: {refusal}");
+    }
+
+    // The sum of 2^8 rows in parts: sixteen parts' four coordinates, from
+    // 256 values and 1024 words of weights, in that order.
+    let parts = "\"tinystark_inner_product_parts_8\"";
+    let takes = "does not take what a sum in parts of 2^8 rows takes";
+    let cases: Vec<(&str, OfLine, &str)> = vec![
+        (
+            "parts-of-one-part",
+            Box::new(|line| line.replace(&sized("output", 64), &sized("output", 4))),
+            takes,
+        ),
+        (
+            "parts-of-a-part-to-a-row",
+            Box::new(|line| line.replace(&sized("output", 64), &sized("output", 1024))),
+            takes,
+        ),
+        (
+            "parts-of-one-coordinate",
+            Box::new(|line| line.replace(&sized("weights", 1024), &sized("weights", 256))),
+            takes,
+        ),
+        (
+            "parts-turned-round",
+            Box::new(|line| {
+                let (values, weights) = (sized("values", 256), sized("weights", 1024));
+                line.replace(&values, "VALUES")
+                    .replace(&weights, &values)
+                    .replace("VALUES", &weights)
+            }),
+            takes,
+        ),
+        (
+            "parts-and-a-carry",
+            Box::new(|line| {
+                let weights = sized("weights", 1024);
+                line.replace(&weights, &format!("{weights}, {}", sized("carry", 4)))
+            }),
+            takes,
+        ),
+        (
+            "parts-of-a-layer",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 8, \"layer\": 0,")),
+            "no sum in parts of 2^8 rows",
+        ),
+        (
+            "parts-of-few",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 3,")),
+            "no sum in parts of 2^3 rows",
+        ),
+        (
+            "parts-twice",
+            Box::new(|line| {
+                let again = line.replace("inner_product_parts_8", "inner_product_parts_8_again");
+                format!("{line}\n{again}")
+            }),
+            "two kernels for the sum in parts of 2^8 rows",
+        ),
+    ];
+    for (name, edit, says) in cases {
+        let dir = changed_device(
+            name,
+            |text| line_changed(&text, parts, edit),
+            untouched,
+            false,
+        );
+        let refusal = refused(&dir);
+        assert!(refusal.contains(says), "{name}: {refusal}");
+    }
+
+    // Neither is a kernel of the CPU's pack: they read what is left on a
+    // device.
+    for (name, operation, says) in [
+        (
+            "cpu-weights",
+            "barycentric_weights",
+            "no point's weights of",
+        ),
+        ("cpu-parts", "inner_product_parts", "no sum in parts of"),
+    ] {
+        let dir = changed_pack(
+            name,
+            |text| {
+                line_changed(&text, "\"tinystark_scale_8\"", |line| {
+                    line.replace(
+                        "\"operation\": \"scale\"",
+                        &format!("\"operation\": \"{operation}\""),
+                    )
+                })
+            },
+            same,
+            false,
+        );
+        let refusal = common::refusal(&dir);
+        assert!(
+            refusal.contains(says) && refusal.contains("a device's"),
+            "{name}: {refusal}"
+        );
+    }
+
+    // A pack written before a device had them is a pack still: the weights
+    // are then the proof library's, and a column is summed by the CPU's
+    // kernels.
+    for (name, operations) in [
+        ("without-weights", &["barycentric_weights"][..]),
+        ("without-parts", &["inner_product_parts"][..]),
+        (
+            "without-what-follows",
+            &[
+                "barycentric_weights",
+                "inner_product_parts",
+                "accumulate_numerators",
+                "combine_quotients",
+                "fold_line",
+                "fold_circle_into_line",
+            ][..],
+        ),
+    ] {
+        let pack = device_without(name, operations);
+        assert!(!pack.device_weights(1 << 16), "{name}");
+        assert_eq!(
+            pack.device_numerators(1 << 16),
+            name != "without-what-follows"
+        );
+    }
+}
+
 fn line(rng: &mut Lcg, log_size: u32) -> Vec<Vec<u32>> {
     (0..log_size as usize - 1)
         .map(|index| {
@@ -606,6 +1218,303 @@ fn a_devices_constraints_are_the_cpus_and_a_table_is_one_or_the_others() {
     }
 }
 
+#[test]
+fn a_tables_constraints_on_a_device_are_the_cpus_from_columns_where_they_are() {
+    let test = "a_tables_constraints_on_a_device_are_the_cpus_from_columns_where_they_are";
+    let Some((device, cpu)) = packs(test) else {
+        return;
+    };
+    let Some((_, log_launch)) = device.device_constraint_kernels() else {
+        eprintln!("{test}: not run, the device's pack has no constraints");
+        return;
+    };
+    let structures = structures();
+    let of = &structures[..6];
+    let named = || {
+        let each = of.iter();
+        each.map(|(name, values, base, secure)| (name.as_str(), *values, *base, *secure))
+    };
+    let mut rng = Lcg(92);
+    // A table whose two cosets are two launches' rows, one of eight, and
+    // one of a single launch, whose rows are then of both cosets.
+    for table_log_size in [log_launch, log_launch + 2, log_launch - 1] {
+        let rows = 2usize << table_log_size;
+        assert!(device.device_constraints(named(), [0], table_log_size, table_log_size + 1));
+        // A pack has the kernels that move a column to a neighbouring row
+        // for the sizes of its FFT's. Where it has them the table reads the
+        // row before and the row after; where it has not, such a table is
+        // the CPU's kernels', and this one reads a row's own alone.
+        let neighbours =
+            device.device_constraints(named(), [0, -1, 1], table_log_size, table_log_size + 1);
+        assert!(neighbours || table_log_size != log_launch);
+        // A table whose rows are fewer than a launch's is not the device's,
+        // whatever it reads.
+        let fewer = table_log_size.min(log_launch - 2);
+        assert!(!device.device_constraints(named(), [0], fewer, fewer + 1));
+        // It has no kernel for a row two on, nor for a table on four
+        // cosets.
+        assert!(!device.device_constraints(named(), [2], table_log_size, table_log_size + 1));
+        assert!(!device.device_constraints(named(), [1], table_log_size - 1, table_log_size + 1));
+        // Each constraint's columns on the device, some twice as long as
+        // the rows that are read, as a column is on the domain it is
+        // committed on; every third value's is in the prover's memory.
+        let held: Vec<Vec<OnDevice>> = of
+            .iter()
+            .map(|(_, values, ..)| {
+                let each = (0..*values).map(|index| kept(&device, &mut rng, rows << (index % 2)));
+                each.collect()
+            })
+            .collect();
+        let constants: Vec<(Vec<u32>, Vec<u32>)> = of
+            .iter()
+            .map(|(_, _, base, secure)| (rng.column(*base), rng.column(4 * secure)))
+            .collect();
+        let coefficients: Vec<Vec<[u32; 4]>> = of
+            .iter()
+            .map(|_| {
+                let each = (0..2).map(|_| std::array::from_fn(|_| rng.element()));
+                each.collect()
+            })
+            .collect();
+        // A constraint's second value is its first's column again, at the
+        // row before, and its fourth the same column at the row after: one
+        // column read at three rows. The others are from a row's own, the
+        // row before and the row after.
+        let which = |index: usize| if index == 1 || index == 3 { 0 } else { index };
+        let offset = |index: usize| match neighbours {
+            true => [0, -1, 0, 1, -1][index % 5],
+            false => 0,
+        };
+        let slices: Vec<Vec<&[u32]>> = held
+            .iter()
+            .map(|columns| {
+                columns
+                    .iter()
+                    .map(|column| column.here.as_slice())
+                    .collect()
+            })
+            .collect();
+        let theirs_given: Vec<Constraint<'_>> = (0..of.len())
+            .map(|k| Constraint {
+                structure: &of[k].0,
+                values: (0..held[k].len())
+                    .map(|index| ConstraintValue {
+                        column: slices[k][which(index)],
+                        offset: offset(index),
+                    })
+                    .collect(),
+                base: &constants[k].0,
+                secure: &constants[k].1,
+                coefficients: coefficients[k].clone(),
+            })
+            .collect();
+        let ours_given: Vec<DeviceConstraint<'_>> = (0..of.len())
+            .map(|k| DeviceConstraint {
+                structure: &of[k].0,
+                values: (0..held[k].len())
+                    .map(|index| DeviceConstraintValue {
+                        column: if which(index) % 3 == 2 {
+                            &slices[k][which(index)] as &dyn Placed
+                        } else {
+                            &held[k][which(index)] as &dyn Placed
+                        },
+                        offset: offset(index),
+                    })
+                    .collect(),
+                base: &constants[k].0,
+                secure: &constants[k].1,
+                coefficients: coefficients[k].clone(),
+            })
+            .collect();
+        let start = Mixed::new(&device, &mut rng, rows);
+        let mut theirs: Four = start.slices().map(<[u32]>::to_vec);
+        cpu.accumulate_constraints(&theirs_given, table_log_size, muts(&mut theirs), 16)
+            .unwrap();
+        let before = device.device_tables();
+        let slices_of_start;
+        let made = device
+            .accumulate_constraints_on_device(
+                &ours_given,
+                table_log_size,
+                placed!(start, slices_of_start),
+            )
+            .unwrap();
+        assert!(
+            fetched(made) == theirs,
+            "a table of 2^{table_log_size} rows"
+        );
+        assert!(device.device_tables().0 > before.0);
+        // A second table's are added to what the first left on the device.
+        let slices_of_start;
+        let first = device
+            .accumulate_constraints_on_device(
+                &ours_given[..3],
+                table_log_size,
+                placed!(start, slices_of_start),
+            )
+            .unwrap();
+        let first: Vec<OnDevice> = first
+            .into_iter()
+            .map(|there| {
+                let here = there.to_host(4).unwrap();
+                let here = here.as_slice().iter().map(|value| value.0).collect();
+                OnDevice { there, here }
+            })
+            .collect();
+        let both = device
+            .accumulate_constraints_on_device(
+                &ours_given[3..],
+                table_log_size,
+                [&first[0], &first[1], &first[2], &first[3]],
+            )
+            .unwrap();
+        assert!(fetched(both) == theirs, "2^{table_log_size} rows, in two");
+        // What a constraint is not given is refused.
+        let slices_of_start;
+        let refused = device
+            .accumulate_constraints_on_device(
+                &ours_given,
+                table_log_size + 1,
+                placed!(start, slices_of_start),
+            )
+            .unwrap_err();
+        assert!(
+            refused.contains("more rows than the table has"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn a_tables_lookup_columns_made_on_a_device_are_the_cpus() {
+    let test = "a_tables_lookup_columns_made_on_a_device_are_the_cpus";
+    let Some((device, cpu)) = packs(test) else {
+        return;
+    };
+    let mut rng = Lcg(93);
+    let elements: [u32; LOOKUP_ELEMENTS] = std::array::from_fn(|_| rng.element());
+    // One launch's rows, and several launches', of two sizes of kernel.
+    for log_rows in [12u32, 13, 16, 17] {
+        let rows = 1usize << log_rows;
+        assert!(device.device_fractions(rows));
+        let columns: Vec<Vec<u32>> = (0..9).map(|_| column(&mut rng, rows)).collect();
+        let of = |index: usize| LookupValue::Column(&columns[index]);
+        // Entries of six values and of fewer, of columns and of constants,
+        // with each kind of multiplicity, some reading a column another
+        // reads: three columns of two entries and one of one.
+        let entries = [
+            LookupEntry {
+                multiplicity: Multiplicity::One,
+                values: vec![of(0), of(1), LookupValue::Constant(7), of(2), of(3), of(4)],
+            },
+            LookupEntry {
+                multiplicity: Multiplicity::Column(&columns[5]),
+                values: vec![of(1), LookupValue::Constant(P - 1)],
+            },
+            LookupEntry {
+                multiplicity: Multiplicity::Negated(&columns[6]),
+                values: vec![of(7), of(0), of(8)],
+            },
+            LookupEntry {
+                multiplicity: Multiplicity::Negated(&columns[5]),
+                values: vec![LookupValue::Constant(0)],
+            },
+            LookupEntry {
+                multiplicity: Multiplicity::One,
+                values: vec![],
+            },
+            LookupEntry {
+                multiplicity: Multiplicity::Column(&columns[8]),
+                values: vec![of(2), of(2), of(2), of(2), of(2), of(2)],
+            },
+            LookupEntry {
+                multiplicity: Multiplicity::Negated(&columns[0]),
+                values: vec![of(6)],
+            },
+        ];
+        let pairs: Vec<&[LookupEntry<'_>]> = entries.chunks(2).collect();
+        let mut theirs: Vec<Four> = Vec::new();
+        for pair in &pairs {
+            let mut made = unwritten(rows);
+            cpu.lookup_fractions(
+                pair,
+                &elements,
+                theirs.last().map(refs),
+                muts(&mut made),
+                16,
+            )
+            .unwrap();
+            theirs.push(made);
+        }
+        let before = (device.device_tables(), device.lookup_rows());
+        let ours = device
+            .lookup_columns_on_device(&pairs, &elements, rows)
+            .unwrap();
+        assert_eq!(ours.len(), theirs.len());
+        for (index, (ours, theirs)) in ours.into_iter().zip(&theirs).enumerate() {
+            assert!(
+                fetched(ours) == *theirs,
+                "column {index} of 2^{log_rows} rows"
+            );
+        }
+        let after = (device.device_tables(), device.lookup_rows());
+        assert!(after.0 .1 > before.0 .1);
+        assert_eq!(after.1 .0 - before.1 .0, (rows * entries.len()) as u64);
+        // A column of three entries is refused, and one of another length.
+        let refused = device
+            .lookup_columns_on_device(&[&entries[..3]], &elements, rows)
+            .unwrap_err();
+        assert!(refused.contains("one or of two"), "{refused}");
+        let refused = device
+            .lookup_columns_on_device(&pairs, &elements, 2 * rows)
+            .unwrap_err();
+        assert!(refused.contains("is not of the"), "{refused}");
+    }
+}
+
+#[test]
+fn a_columns_rows_read_together_from_a_device_are_its_values() {
+    let test = "a_columns_rows_read_together_from_a_device_are_its_values";
+    let Some((device, _)) = packs(test) else {
+        return;
+    };
+    assert!(device.device_reads_rows());
+    let mut rng = Lcg(94);
+    let column = kept(&device, &mut rng, 1 << 14);
+    if column.there.pin().unwrap().is_none() {
+        // With no room on the device the column was moved out as soon as
+        // it was sent: there is nothing there to read, and nothing is.
+        let rows: std::sync::Arc<[usize]> = vec![1, 2, 3].into();
+        assert!(!device.read_rows(&column.there, &rows).unwrap());
+        assert_eq!(column.there.read_before(1), None);
+        return;
+    }
+    // No row, one, a launch's sixteen, one more, and many, some twice.
+    for count in [0usize, 1, 16, 17, 116] {
+        let rows: std::sync::Arc<[usize]> = (0..count)
+            .map(|index| (index * 7919 + index / 3) % column.here.len())
+            .chain((count > 20).then_some(7919))
+            .collect();
+        assert!(column.there.read_before(5).is_none() || rows.contains(&5) || count == 0);
+        let before = device.device_traffic();
+        assert!(device.read_rows(&column.there, &rows).unwrap());
+        let after = device.device_traffic();
+        for row in rows.iter() {
+            assert_eq!(column.there.read_before(*row), Some(column.here[*row]));
+        }
+        assert_eq!(column.there.read_before(3), None);
+        // A launch for each sixteen, and one copy back of as many words.
+        assert_eq!(after.0 - before.0, rows.len().div_ceil(16) as u64);
+        assert_eq!(after.2 - before.2, 4 * 16 * rows.len().div_ceil(16) as u64);
+        assert_eq!(after.1, before.1);
+    }
+    // A pack written before a device had the kernel reads none together.
+    let without = device_without("without-pick", &["pick"]);
+    assert!(!without.device_reads_rows());
+    let rows: std::sync::Arc<[usize]> = vec![1, 2, 3].into();
+    assert!(!without.read_rows(&column.there, &rows).unwrap());
+}
+
 // ---------------------------------------------------------------------------
 // What is refused
 // ---------------------------------------------------------------------------
@@ -921,6 +1830,356 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
     // No pack there at all.
     let nowhere = Path::new(env!("CARGO_TARGET_TMPDIR")).join("device-changed/nowhere");
     assert!(refused(&nowhere).contains("kernels.json"));
+}
+
+#[test]
+fn a_devices_lifts_and_hashing_of_pairs_are_refused_unless_they_are_what_they_say() {
+    let test = "a_devices_lifts_and_hashing_of_pairs_are_refused_unless_they_are_what_they_say";
+    if packs(test).is_none() {
+        return;
+    }
+    let untouched = |images: Vec<u8>| images;
+    // A lift of a column's rows by 2^3 to 2^8 rows: 256 values from 32.
+    let lift = "\"tinystark_lift_8_by_3_of_1\"";
+    const OUT: &str = "{\"role\": \"output\", \"dtype\": \"uint32\", \"size\": 256}";
+    const VALUES: &str = "{\"role\": \"values\", \"dtype\": \"uint32\", \"size\": 32}";
+    fn sized(role: &str, size: usize) -> String {
+        format!("{{\"role\": \"{role}\", \"dtype\": \"uint32\", \"size\": {size}}}")
+    }
+    let takes = "does not take what a lift to 2^8 rows takes";
+    let cases: Vec<(&str, OfLine, &str)> = vec![
+        (
+            "lift-of-two-words",
+            Box::new(|line| {
+                line.replace(OUT, &sized("output", 512))
+                    .replace(VALUES, &sized("values", 64))
+            }),
+            takes,
+        ),
+        (
+            "lift-by-nothing",
+            Box::new(|line| line.replace(VALUES, &sized("values", 256))),
+            takes,
+        ),
+        (
+            "lift-by-its-rows",
+            Box::new(|line| line.replace(VALUES, &sized("values", 1))),
+            takes,
+        ),
+        (
+            "lift-of-no-values",
+            Box::new(|line| line.replace(VALUES, &sized("values", 0))),
+            takes,
+        ),
+        (
+            "lift-by-no-power",
+            Box::new(|line| line.replace(VALUES, &sized("values", 48))),
+            takes,
+        ),
+        (
+            "lift-of-another",
+            Box::new(|line| line.replace(VALUES, &sized("column", 32))),
+            takes,
+        ),
+        (
+            "lift-of-two",
+            Box::new(|line| line.replace(VALUES, &format!("{VALUES}, {VALUES}"))),
+            takes,
+        ),
+        (
+            "lift-of-a-layer",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 8, \"layer\": 1,")),
+            "no lift to 2^8 rows",
+        ),
+        (
+            "lift-to-few",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 3,")),
+            "no lift to 2^3 rows",
+        ),
+        (
+            "lift-to-many",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 23,")),
+            "no lift to 2^23 rows",
+        ),
+        (
+            "lift-twice",
+            Box::new(|line| {
+                let again = line.replace("lift_8_by_3_of_1", "lift_8_by_3_of_1_again");
+                format!("{line}\n{again}")
+            }),
+            "two kernels for the lift of rows of 1 words by 2^3 to 2^8 rows",
+        ),
+    ];
+    for (name, edit, says) in cases {
+        let dir = changed_device(
+            name,
+            |text| line_changed(&text, lift, edit),
+            untouched,
+            false,
+        );
+        let refusal = refused(&dir);
+        assert!(refusal.contains(says), "{name}: {refusal}");
+    }
+
+    // The hashing of 2^8 pairs: 2048 words of states from as many, and
+    // 4096 of the layer below.
+    let pairs = "\"tinystark_blake2s_compress_pairs_8\"";
+    const BELOW: &str = "{\"role\": \"pairs\", \"dtype\": \"uint32\", \"size\": 4096}";
+    const STATE: &str = "{\"role\": \"state\", \"dtype\": \"uint32\", \"size\": 2048}";
+    let takes = "does not take what a hashing of 2^8 pairs takes";
+    let cases: Vec<(&str, OfLine, &str)> = vec![
+        (
+            "pairs-of-half",
+            Box::new(|line| line.replace(BELOW, &sized("pairs", 2048))),
+            takes,
+        ),
+        (
+            "pairs-of-columns",
+            Box::new(|line| line.replace(BELOW, &sized("message_0", 4096))),
+            takes,
+        ),
+        (
+            "pairs-twice",
+            Box::new(|line| line.replace(STATE, BELOW)),
+            takes,
+        ),
+        (
+            "pairs-and-more",
+            Box::new(|line| line.replace(BELOW, &format!("{BELOW}, {}", sized("zeros", 256)))),
+            takes,
+        ),
+        (
+            "pairs-written-short",
+            Box::new(|line| line.replace(&sized("output", 2048), &sized("output", 1024))),
+            takes,
+        ),
+        (
+            "pairs-of-a-layer",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 8, \"layer\": 0,")),
+            "no hashing of 2^8 pairs",
+        ),
+        (
+            "pairs-of-few",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 3,")),
+            "no hashing of 2^3 pairs",
+        ),
+    ];
+    for (name, edit, says) in cases {
+        let dir = changed_device(
+            name,
+            |text| line_changed(&text, pairs, edit),
+            untouched,
+            false,
+        );
+        let refusal = refused(&dir);
+        assert!(refusal.contains(says), "{name}: {refusal}");
+    }
+
+    // Neither is a kernel of the CPU's pack: they read what is left on a
+    // device.
+    for (name, operation, says) in [
+        ("cpu-lift", "lift", "no lift to"),
+        ("cpu-pairs", "blake2s_compress_pairs", "no hashing of"),
+    ] {
+        let dir = changed_pack(
+            name,
+            |text| {
+                line_changed(&text, "\"tinystark_scale_8\"", |line| {
+                    line.replace(
+                        "\"operation\": \"scale\"",
+                        &format!("\"operation\": \"{operation}\""),
+                    )
+                })
+            },
+            same,
+            false,
+        );
+        let refusal = common::refusal(&dir);
+        assert!(
+            refusal.contains(says) && refusal.contains("a device's"),
+            "{name}: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn a_devices_neighbouring_rows_and_pick_are_refused_unless_they_are_what_they_say() {
+    let test = "a_devices_neighbouring_rows_and_pick_are_refused_unless_they_are_what_they_say";
+    if packs(test).is_none() {
+        return;
+    }
+    let untouched = |images: Vec<u8>| images;
+    fn sized(role: &str, size: usize) -> String {
+        format!("{{\"role\": \"{role}\", \"dtype\": \"uint32\", \"size\": {size}}}")
+    }
+    // The rows one back of 2^8 rows: 256 values from 256, and a step.
+    let neighbour = "\"tinystark_neighbour_8_back_1\"";
+    let takes = "does not take what the neighbouring rows of 2^8 rows take";
+    let none = "no neighbouring rows of 2^";
+    let cases: Vec<(&str, OfLine, &str)> = vec![
+        (
+            "neighbour-by-no-step",
+            Box::new(|line| line.replace("\"step\": -1, ", "")),
+            none,
+        ),
+        (
+            "neighbour-by-nothing",
+            Box::new(|line| line.replace("\"step\": -1,", "\"step\": 0,")),
+            none,
+        ),
+        (
+            "neighbour-of-a-layer",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 8, \"layer\": 1,")),
+            none,
+        ),
+        (
+            "neighbour-of-few",
+            Box::new(|line| line.replace("\"log_size\": 8,", "\"log_size\": 5,")),
+            none,
+        ),
+        (
+            "neighbour-of-half",
+            Box::new(|line| line.replace(&sized("values", 256), &sized("values", 128))),
+            takes,
+        ),
+        (
+            "neighbour-written-short",
+            Box::new(|line| line.replace(&sized("output", 256), &sized("output", 128))),
+            takes,
+        ),
+        (
+            "neighbour-of-two",
+            Box::new(|line| {
+                let values = sized("values", 256);
+                line.replace(&values, &format!("{values}, {}", sized("twiddles", 256)))
+            }),
+            takes,
+        ),
+        (
+            "neighbour-twice",
+            Box::new(|line| {
+                let again = line.replace("neighbour_8_back_1", "neighbour_8_back_1_again");
+                format!("{line}\n{again}")
+            }),
+            "two kernels for the rows -1 on of 2^8 rows",
+        ),
+    ];
+    for (name, edit, says) in cases {
+        let dir = changed_device(
+            name,
+            |text| line_changed(&text, neighbour, edit),
+            untouched,
+            false,
+        );
+        let refusal = refused(&dir);
+        assert!(refusal.contains(says), "{name}: {refusal}");
+    }
+    // A step is a neighbouring row's kernel's alone.
+    let dir = changed_device(
+        "a-fold-by-a-step",
+        |text| {
+            line_changed(&text, "\"tinystark_fold_line_8\"", |line| {
+                line.replace("\"log_size\": 8,", "\"log_size\": 8, \"step\": 1,")
+            })
+        },
+        untouched,
+        false,
+    );
+    let refusal = refused(&dir);
+    assert!(refusal.contains("no kernel that does"), "{refusal}");
+
+    // The pick of sixteen words, each from a buffer of one.
+    let pick = "\"tinystark_pick_0_of_16\"";
+    let takes = "does not take what a pick of 16 words takes";
+    let cases: Vec<(&str, OfLine, &str)> = vec![
+        (
+            "pick-of-fifteen",
+            Box::new(|line| line.replace(&format!("{}, ", sized("word_3", 1)), "")),
+            takes,
+        ),
+        (
+            "pick-of-two-words-in-one",
+            Box::new(|line| line.replace(&sized("word_3", 1), &sized("word_3", 2))),
+            takes,
+        ),
+        (
+            "pick-of-one-word-twice",
+            Box::new(|line| line.replace(&sized("word_3", 1), &sized("word_4", 1))),
+            takes,
+        ),
+        (
+            "pick-written-short",
+            Box::new(|line| line.replace(&sized("output", 16), &sized("output", 8))),
+            takes,
+        ),
+        (
+            "pick-of-rows",
+            Box::new(|line| line.replace("\"log_size\": 0,", "\"log_size\": 4,")),
+            "no pick of words of 2^4 rows",
+        ),
+        (
+            "pick-of-a-layer",
+            Box::new(|line| line.replace("\"log_size\": 0,", "\"log_size\": 0, \"layer\": 0,")),
+            "no pick of words of 2^0 rows",
+        ),
+        (
+            "pick-twice",
+            Box::new(|line| {
+                let again = line.replace("pick_0_of_16", "pick_0_of_16_again");
+                format!("{line}\n{again}")
+            }),
+            "two kernels for the pick of 16 words",
+        ),
+    ];
+    for (name, edit, says) in cases {
+        let dir = changed_device(
+            name,
+            |text| line_changed(&text, pick, edit),
+            untouched,
+            false,
+        );
+        let refusal = refused(&dir);
+        assert!(refusal.contains(says), "{name}: {refusal}");
+    }
+
+    // Neither is a kernel of the CPU's pack.
+    for (name, operation, says) in [
+        ("cpu-neighbour", "neighbour", "no neighbouring rows of"),
+        ("cpu-pick", "pick", "no pick of words of"),
+    ] {
+        let dir = changed_pack(
+            name,
+            |text| {
+                line_changed(&text, "\"tinystark_scale_8\"", |line| {
+                    line.replace(
+                        "\"operation\": \"scale\"",
+                        &format!("\"operation\": \"{operation}\""),
+                    )
+                })
+            },
+            same,
+            false,
+        );
+        let refusal = common::refusal(&dir);
+        assert!(
+            refusal.contains(says) && refusal.contains("a device's"),
+            "{name}: {refusal}"
+        );
+    }
+
+    // A pack written before a device had them is a pack still: a table
+    // that reads a neighbouring row is then the CPU's kernels' to do, and
+    // a column is opened a value at a time.
+    let structures = structures();
+    let named = || {
+        let each = structures.iter().take(3);
+        each.map(|(name, values, base, secure)| (name.as_str(), *values, *base, *secure))
+    };
+    let without = device_without("without-neighbours", &["neighbour"]);
+    assert!(without.device_constraints(named(), [0], 8, 9));
+    assert!(!without.device_constraints(named(), [0, -1], 8, 9));
+    let without = device_without("without-fractions", &["lookup_fractions"]);
+    assert!(!without.device_fractions(1 << 12));
 }
 
 #[test]

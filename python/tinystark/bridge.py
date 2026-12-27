@@ -455,9 +455,12 @@ def setup(
     ``device`` names the device the tinygrad backend's kernels run on, as
     :class:`Prover` has it. With ``"CUDA"``, the kernels for the card are
     written too, into ``model_dir/kernels/cuda``, which needs NVRTC, of the
-    CUDA toolkit; the prover itself needs only the card's driver. Columns
-    stay in the prover's own memory, and the card is sent what it is
-    quicker at: see ``docs/TINYGRAD_BACKEND.md``.
+    CUDA toolkit; the prover itself needs only the card's driver. A
+    commitment's columns of 2^16 values and more are transformed and hashed
+    on the card, and stay there until the prover reads them:
+    ``docs/DEVICE_COLUMNS.md``. ``TINYSTARK_DEVICE_MEMORY`` says how many
+    bytes of the card they may take; when that is spent, the columns used
+    longest ago are moved back to the prover's memory.
     """
     if matmul not in MATMUL_CHOICES:
         raise ValueError(f"matmul must be one of {MATMUL_CHOICES}, not {matmul!r}")

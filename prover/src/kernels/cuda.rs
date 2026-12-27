@@ -10,10 +10,12 @@
 //! PTX that tinygrad had NVRTC make of it, and the driver compiles that for
 //! the card it finds.
 //!
-//! **Columns stay in the prover's own memory.** A kernel's inputs are sent,
-//! it is launched, and what it wrote is fetched: a launch at a time, one
-//! thread at a time. So a card smaller than a proof is no obstacle, and
-//! nothing here knows what a column is.
+//! **Nothing here knows what a column is.** A kernel's inputs are sent, it
+//! is launched, and what it wrote is fetched or left where it is: a launch
+//! at a time, one thread at a time. The columns that stay on the card are
+//! `resident.rs`'s, which keeps its list of them in what is kept here of
+//! the card, and is asked to move one out when the card has no memory left
+//! to give.
 //!
 //! **A kernel's image is code**, as a C pack's source is: loading it runs it
 //! on the card with the prover's rights there.
@@ -24,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::loader::Library;
+use super::resident;
 
 /// The driver's library, by the name the system's loader finds it under.
 const DRIVER: &str = "libcuda.so.1";
@@ -39,6 +42,13 @@ type Module = *mut c_void;
 type Function = *mut c_void;
 /// An address in the card's memory.
 pub(super) type Address = u64;
+
+#[cfg(test)]
+thread_local! {
+    /// For a test: the bytes of columns above which the card says it has
+    /// no memory to give this thread.
+    pub(super) static FULL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 /// The driver's launch: a function, how many groups of threads along three
 /// axes and how many threads in a group, the shared memory of a group, a
@@ -104,6 +114,8 @@ driver! {
     mem_get_info: "cuMemGetInfo_v2", unsafe extern "C" fn(*mut usize, *mut usize) -> Status;
     memcpy_to: "cuMemcpyHtoD_v2", unsafe extern "C" fn(Address, *const c_void, usize) -> Status;
     memcpy_from: "cuMemcpyDtoH_v2", unsafe extern "C" fn(*mut c_void, Address, usize) -> Status;
+    memcpy_within: "cuMemcpyDtoD_v2", unsafe extern "C" fn(Address, Address, usize) -> Status;
+    memset: "cuMemsetD32_v2", unsafe extern "C" fn(Address, c_uint, usize) -> Status;
     launch_kernel: "cuLaunchKernel", Launch;
     get_error_string: "cuGetErrorString", unsafe extern "C" fn(Status, *mut *const c_char) -> Status;
 }
@@ -137,6 +149,8 @@ struct State {
     /// Values that are the same for every launch, sent once and kept for as
     /// long as the process runs: by what they are and how many words.
     constants: BTreeMap<(&'static str, usize), Address>,
+    /// The columns that stay on the card: `resident.rs`'s.
+    columns: resident::Registry,
 }
 
 /// A card with a context of the prover's on it.
@@ -149,6 +163,11 @@ pub(super) struct Device {
     state: Mutex<State>,
     /// What went wrong in a launch whose caller could not be told.
     failure: Mutex<Option<String>>,
+    /// Buffers whose owners were dropped, with the column each was, if it
+    /// was one: given back by the next thread to take the card. An owner
+    /// may be dropped by a thread that holds the card, and so cannot take
+    /// it to give its buffer back.
+    dropped: Mutex<Vec<(Buffer, Option<u64>)>>,
     launches: AtomicU64,
     sent: AtomicU64,
     fetched: AtomicU64,
@@ -203,6 +222,10 @@ impl Device {
             )?;
             CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned()
         };
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: the driver writes two sizes to the places it is given.
+        let status = unsafe { (driver.mem_get_info)(&mut free, &mut total) };
+        driver.check(status, "asking the card how much memory it has free")?;
         Ok(Self {
             driver,
             context: super::Shared(context),
@@ -212,8 +235,10 @@ impl Device {
                 spare: BTreeMap::new(),
                 spare_bytes: 0,
                 constants: BTreeMap::new(),
+                columns: resident::Registry::new(free)?,
             }),
             failure: Mutex::new(None),
+            dropped: Mutex::new(Vec::new()),
             launches: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
@@ -258,10 +283,32 @@ impl Device {
         let status = unsafe { (self.driver.ctx_set_current)(self.context.get()) };
         self.driver
             .check(status, "making the context this thread's")?;
-        Ok(Session {
+        let mut session = Session {
             device: self,
             state,
-        })
+        };
+        let dropped =
+            std::mem::take(&mut *self.dropped.lock().unwrap_or_else(|held| held.into_inner()));
+        for (buffer, column) in dropped {
+            if let Some(column) = column {
+                session
+                    .state
+                    .columns
+                    .forget(column, 4 * buffer.words.max(1));
+            }
+            session.release(buffer);
+        }
+        Ok(session)
+    }
+
+    /// Takes a buffer whose owner is being dropped, to be given back by the
+    /// next thread to take the card. `column` is the column of
+    /// `resident.rs`'s list that it was, if it was one.
+    pub(super) fn drop_later(&self, buffer: Buffer, column: Option<u64>) {
+        self.dropped
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .push((buffer, column));
     }
 
     /// Keeps `why` for [`Device::failure`], unless something is kept.
@@ -397,6 +444,16 @@ impl Buffer {
         assert!(at <= self.words);
         self.address + 4 * at as u64
     }
+
+    /// How many words the buffer is.
+    pub(super) const fn words(&self) -> usize {
+        self.words
+    }
+
+    /// The bytes of the card's memory the buffer takes.
+    pub(super) fn bytes(&self) -> usize {
+        4 * self.words.max(1)
+    }
 }
 
 /// The card, held by one thread.
@@ -426,13 +483,17 @@ impl Session<'_> {
             return Ok(Buffer { address, words });
         }
         let mut address: Address = 0;
-        // SAFETY: the driver writes an address to the place it is given.
-        let mut status = unsafe { (self.device.driver.mem_alloc)(&mut address, bytes) };
+        let mut status = self.take(&mut address, bytes);
         if status != 0 && self.state.spare_bytes > 0 {
             // The card may be full of what no launch is using.
             self.free_spare();
-            // SAFETY: as above.
-            status = unsafe { (self.device.driver.mem_alloc)(&mut address, bytes) };
+            status = self.take(&mut address, bytes);
+        }
+        // Or of columns: the one used longest ago is moved to the host, and
+        // then the next, until there is room or none is left to move.
+        while status != 0 && resident::move_one_out(self)? {
+            self.free_spare();
+            status = self.take(&mut address, bytes);
         }
         if status != 0 {
             let (mut free, mut total) = (0usize, 0usize);
@@ -442,6 +503,25 @@ impl Session<'_> {
                 + &format!(": {bytes} bytes asked for, {free} free of {total}"));
         }
         Ok(Buffer { address, words })
+    }
+
+    /// Asks the driver for `bytes` of the card's memory, and gives its
+    /// answer: zero, and the address written, or why not.
+    fn take(&mut self, address: &mut Address, bytes: usize) -> Status {
+        // A test may say that the card is out of memory for this thread
+        // while its columns hold more than so many bytes: a card is not
+        // filled to see what a full one does.
+        #[cfg(test)]
+        if FULL_AT
+            .get()
+            .is_some_and(|most| self.state.columns.held() + bytes > most)
+        {
+            /// The driver's own status for it.
+            const OUT_OF_MEMORY: Status = 2;
+            return OUT_OF_MEMORY;
+        }
+        // SAFETY: the driver writes an address to the place it is given.
+        unsafe { (self.device.driver.mem_alloc)(address, bytes) }
     }
 
     /// Where the card keeps the `words` values that `make` gives, which are
@@ -479,6 +559,14 @@ impl Session<'_> {
     }
 
     fn free_spare(&mut self) {
+        if self.state.spare_bytes == 0 {
+            return;
+        }
+        // A buffer given back may still be read or written by a kernel that
+        // was launched and has not run: it is another launch's to use, in
+        // its turn, and not the driver's to take away before then.
+        // SAFETY: the context is this thread's.
+        unsafe { (self.device.driver.ctx_synchronize)() };
         for (_, spare) in std::mem::take(&mut self.state.spare) {
             for address in spare {
                 // SAFETY: the address is of memory this device took and
@@ -487,6 +575,11 @@ impl Session<'_> {
             }
         }
         self.state.spare_bytes = 0;
+    }
+
+    /// The list of the columns that stay on the card.
+    pub(super) fn columns(&mut self) -> &mut resident::Registry {
+        &mut self.state.columns
     }
 
     /// `values` to the buffer, from its word `at` on.
@@ -508,13 +601,28 @@ impl Session<'_> {
         words: usize,
     ) -> Result<(), String> {
         assert!(at + words <= buffer.words);
+        // SAFETY: the caller's, and the buffer has room from `at` on.
+        unsafe { self.send_to(buffer.at(at), from, words) }
+    }
+
+    /// `words` values at `from` to the card's memory at `address`.
+    ///
+    /// # Safety
+    ///
+    /// `from` is good for reading `words` words, and `address` is of
+    /// memory of this device's with room for as many.
+    pub(super) unsafe fn send_to(
+        &self,
+        address: Address,
+        from: *const u32,
+        words: usize,
+    ) -> Result<(), String> {
         if words == 0 {
             return Ok(());
         }
         let start = std::time::Instant::now();
-        // SAFETY: the caller's, and the buffer has room from `at` on.
-        let status =
-            unsafe { (self.device.driver.memcpy_to)(buffer.at(at), from.cast(), 4 * words) };
+        // SAFETY: the caller's.
+        let status = unsafe { (self.device.driver.memcpy_to)(address, from.cast(), 4 * words) };
         self.device
             .sending
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -550,13 +658,29 @@ impl Session<'_> {
         words: usize,
     ) -> Result<(), String> {
         assert!(at + words <= buffer.words);
+        // SAFETY: the caller's, and the buffer has `words` words from `at`.
+        unsafe { self.fetch_from(buffer.at(at), into, words) }
+    }
+
+    /// `words` values of the card's memory at `address`, to `into`, once
+    /// every kernel launched has run.
+    ///
+    /// # Safety
+    ///
+    /// `into` is good for writing `words` words, and `address` is of
+    /// memory of this device's that has as many.
+    pub(super) unsafe fn fetch_from(
+        &self,
+        address: Address,
+        into: *mut u32,
+        words: usize,
+    ) -> Result<(), String> {
         if words == 0 {
             return Ok(());
         }
         let start = std::time::Instant::now();
-        // SAFETY: the caller's, and the buffer has `words` words from `at`.
-        let status =
-            unsafe { (self.device.driver.memcpy_from)(into.cast(), buffer.at(at), 4 * words) };
+        // SAFETY: the caller's.
+        let status = unsafe { (self.device.driver.memcpy_from)(into.cast(), address, 4 * words) };
         self.device
             .fetching
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -564,6 +688,37 @@ impl Session<'_> {
             .fetched
             .fetch_add(4 * words as u64, Ordering::Relaxed);
         self.check(status, "fetching values from the card")
+    }
+
+    /// `words` values of the card's memory at `from`, to its memory at
+    /// `to`, in their turn among the kernels launched: nothing leaves the
+    /// card.
+    ///
+    /// Both must be of memory of this device's with as many words, and the
+    /// two stretches must not overlap.
+    pub(super) fn copy(&self, to: Address, from: Address, words: usize) -> Result<(), String> {
+        if words == 0 {
+            return Ok(());
+        }
+        let bytes = 4 * words as u64;
+        assert!(to + bytes <= from || from + bytes <= to);
+        // SAFETY: the caller's: both stretches are this device's.
+        let status = unsafe { (self.device.driver.memcpy_within)(to, from, 4 * words) };
+        self.check(status, "copying values on the card")
+    }
+
+    /// `words` values of the card's memory from `address` on each made
+    /// `value`, in their turn among the kernels launched: one value at
+    /// every row, with nothing sent.
+    ///
+    /// The address must be of memory of this device's with as many words.
+    pub(super) fn fill(&self, address: Address, value: u32, words: usize) -> Result<(), String> {
+        if words == 0 {
+            return Ok(());
+        }
+        // SAFETY: the caller's: the stretch is this device's.
+        let status = unsafe { (self.device.driver.memset)(address, value, words) };
+        self.check(status, "filling values on the card")
     }
 
     /// Launches `kernel` on the card's memory at `addresses`: where it

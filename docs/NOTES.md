@@ -2957,6 +2957,222 @@ About the CUDA driver, 580.196.07:
 - **A copy from the card into pages the process has not yet written** is far slower than one
   into pages it has: the driver takes each page as it comes to it.
 
+## Columns that live on the card, step 1
+
+On 2026-12-25, [step 1](DEVICE_COLUMNS.md#step-1-measured). About Stwo 2.3.0, read in its
+source and seen in what a proof allocates:
+
+- **Its own code reads a column a value at a time, at the queries**, and reads whole only
+  FRI's last layer and a line at the end of FRI. Everything else is a backend's operation.
+- **A committed tree keeps each polynomial's evaluations and drops its coefficients**, unless
+  the commitment scheme is told to keep them. This prover does not tell it to: a column's
+  value at a point is then a sum over the evaluations with the point's weights.
+- **A tree's layers are 64 bytes a leaf**: 32 for the leaves' hashes and 32 for all the layers
+  above. A hash is aligned to 32 bytes; a column's vector of 16 values to 64.
+- **A neighbouring row, in a column's stored order**, is `offset_bit_reversed_circle_domain_index`:
+  the index's bits reversed, then a roll inside each half of the domain, forwards in the first
+  and backwards in the second, then the bits reversed again.
+- **The span named `Commitment` is entered twice for each tree**, one inside the other: a sum
+  of its times counts each tree twice.
+
+About tinygrad 0.14.0:
+
+- **A reshape to one axis for each bit of an index, and the axes permuted in reverse, is a
+  bit reversal**, and tinygrad writes it as one kernel that reads each value once, at 2^24
+  values too.
+- **Indexing by a tensor of indices, and `gather`, are two kernels**, and `cumsum` over 2^16
+  values is three.
+- **tinygrad's CPU device runs clang**, which this machine does not have: a probe that runs a
+  program there needs `CC` to name another compiler.
+
+## Columns that live on the card, step 2
+
+On 2026-12-26, [step 2](DEVICE_COLUMNS.md#step-2-built-the-backends-own-column). About Stwo
+2.3.0 and its constraint framework, read in their source:
+
+- **A backend's column type needs nothing but the `Column` trait's methods**, with `Clone`,
+  `Debug`, `FromIterator`, `Send` and `Sync`. Nothing in the library reaches past them.
+- **The constraint accumulator's powers of the random coefficient are private**, and so is the
+  column it holds for each domain. `columns` gives a table its powers and that column, and
+  given a count of zero it gives the column and takes no powers: that is the only way in.
+- **The powers are `1, c, c^2` and so on, each computed the same way whatever their number**,
+  and a table takes its own from the end. An accumulator made with the same coefficient and
+  fewer powers gives the same values at the same places.
+- **The framework's code for the SIMD backend adds to the accumulator's column**, row by row,
+  and does a table of fewer than 2^5 rows by copying the columns to the CPU backend's and
+  back.
+- **A sum in the SIMD backend's vectors can hold zero as P or as 0**, by the order it was made
+  in, and a committed column is hashed as it is held. So an operation left to the SIMD backend
+  has to be that backend's own steps on the same values, not another route to the same field
+  element.
+- **The SIMD backend halves a column's vectors and its length each on its own**: a column that
+  is not whole vectors splits into halves that cannot always be read. No proof of ours splits
+  one.
+- **`LineDomain` has no equality**; its coset has.
+
+## Columns that live on the card, step 3
+
+Read in Stwo's source, 2.3.0, and in tinygrad at the pin, while a commitment's columns were moved
+onto the card.
+
+- **A commitment asks the backend for four things in a fixed order.** `TreeBuilder::extend_evals`
+  calls `interpolate_columns`; `CommitmentTreeProver::new` calls `evaluate_polynomials` for the
+  whole tree, and then `MerkleProverLifted::commit`, which sorts the columns by size, calls
+  `build_leaves` once, and `build_next_layer` once for each layer down to the root. So each layer
+  of hashes is read by exactly one call, the one that makes the layer above it, and a layer's
+  copy on the card can be given up by that call.
+- **The coefficients are dropped as soon as the tree is made**, when the scheme was not asked to
+  keep them, which this prover does not ask. A column of coefficients is on the card from its
+  interpolation to the end of the tree's extension and no longer.
+- **The pool of columns gives nothing back within a proof.** `BaseColumnPool::take_or_alloc` asks
+  the backend for an `uninitialized` column when it has none, and columns are given back only at
+  the end of `prove_values`. This prover makes a new pool for the model's own tree, and the
+  scheme's is its own: so every buffer an extension is handed is a new one that nothing has
+  written. A column made to be written therefore takes no memory until it is asked for, and
+  none of the host's if the card makes it.
+- **Everything after the commitment still reads a column whole on the host.** A column's value at
+  a point is a sum over its evaluations, the constraints read them, and so do FRI's quotients.
+  Until steps 4 and 5 each committed column is fetched once, when the first of those reads it.
+  Opening a tree at the queries reads a value at a time through `Column::at`, and by then the
+  column is in host memory: the reads of one value from the card are a test's, not yet a proof's.
+- **`Column` asks for `Send + Sync`**, and Stwo evaluates columns at a point from many threads at
+  once. A column that fetches itself on a read is fetched once whoever asks first.
+- **A lifted tree's leaves can be taller than its tallest column.** `lifting_log_size` is the
+  scheme's, and where it is given a tree's leaves are that many whatever its columns are. The
+  prover's parameters leave it unset, so a tree's leaves are its tallest column's; a tree that is
+  lifted is reached by the tests alone.
+- **tinygrad writes a lift as one kernel**: a reshape, an expand and a `contiguous`. For CUDA it
+  is launched as a group of threads to a few rows, each thread one word. The hashing of a layer
+  from the one below is the compression it already wrote, reading its sixteen words from one
+  buffer in place of sixteen: one kernel, with the rows' loop written out as the compression's is.
+- **The driver's `cuMemFree` is not documented to wait for kernels that were launched and have
+  not run.** Buffers given back are kept for the next launch of their size, which the card does
+  in the order it was asked; where they are freed, the card is waited for first.
+
+Where the plan was changed by what was found:
+
+- **Twiddles are sent for each call, not kept for a proof.** The plan had them sent once for a
+  domain. They are a few tens of megabytes for the largest domain and a call is a whole tree's
+  columns, and a cache that outlived the call would be keyed by where the host holds them, which
+  is the kind of key the plan's first decision is against.
+- **The smallest column worth leaving on the card is 2^16 values**, as the plan guessed, by
+  measurement: at that size a commitment takes the card what it takes the SIMD backend, and from
+  2^17 the card is ahead.
+- **A column is asked where it is when a driver comes to it.** The first version held every
+  column of a call on the card for the whole call, and with little room nothing could be moved
+  out: a test with room for a third of a tree's columns found it.
+
+## Columns that live on the card, step 4
+
+On 2026-12-26, [step 4](DEVICE_COLUMNS.md#step-4-built-what-follows-a-commitment-on-the-card).
+Read in Stwo's source, 2.3.0, and in tinygrad at the pin, while what follows a commitment was
+moved onto the card.
+
+- **A column at a point is a sum over the column as it is committed**, which is four times its
+  trace under the draft parameters: `prove_values` makes a point's weights for the domain of
+  each column's evaluations, once for each size and point, and each column is then summed with
+  them. That is why it was the largest part of a proof at step 1.
+- **The SIMD backend's weights are one scale for the whole domain over a value for each
+  point**, with the scale's sign turned at every other row: `S_i` is the same on each half
+  coset, and the two halves are each other's conjugates. A domain of one vector it does a point
+  at a time by the CPU backend's formula. The device makes weights for larger domains alone.
+- **`prove_values` asks for a column's points' weights from several threads at once**, and for
+  the columns' sums from many. The domain's points are made once, behind a lock; the card is one
+  thread's at a time.
+- **A domain's first coset is its first points**, in the bit-reversed order a column is stored
+  in, at any blowup: the points FRI's quotient is made at are the first quarter of those the
+  largest columns' weights are made from. A test holds this.
+- **`lift_and_accumulate` adds each column to the sum of the smaller ones before it, lifted**,
+  a pair at a time, and is given the columns in rising order of size. A pair is the unit here
+  too: the pairs too small for the device are the SIMD backend's, and the rest the device's.
+- **FRI's layers are opened by `SecureColumnByCoords::at`**, four reads of one value for each
+  position: with the layers on the card, a proof now reads thousands of single values from it.
+- **The proof library's own test of an opening needs no constraints**: `prove_values` on a
+  scheme whose trees were committed is the whole of what follows a commitment, and its proof is
+  compared between backends as text.
+- **A card's kernel may read several words of a small buffer in one load**, from an address that
+  must then be a multiple of as many words. Sample points' constants laid ten words apart
+  failed with the driver's "misaligned address", reported by the call after. They are sixteen
+  apart.
+- **tinygrad writes four sums over one axis as one kernel in which every thread makes all
+  four.** Given the weights as one buffer of four coordinates it writes one sum, a thread to a
+  part. So a point's weights are on the card as the weights' kernel writes them, a launch's
+  rows of each coordinate in turn, and are read that way.
+- **Step 3's test of a full card stopped finding the card full** once this step's drivers
+  shared the card with it: no column was moved out, in every run. Two things could do it, and
+  which did was not found out. A buffer a launch gave back is handed out again before the card
+  is asked for memory, and the test asked for buffers of a common size. And it said how full
+  the card was once, at its start, while other tests let columns go. It asks for an uncommon
+  size now, and says the card is full each time, while it holds the card.
+
+Where the plan was changed by what was found:
+
+- **The second stage of a sum is the CPU's.** The plan had the sums as two kernels on the card.
+  The card sums a launch's rows in parts of 256 rows, four words a part, and the parts come
+  back to the CPU's kernel for a sum of rows: 64 kB for 2^20 rows.
+- **A domain's points are made by the proof library's own walk of them, on the host, and sent
+  once.** They are kept for as long as weights made from them are, which is to the end of
+  `prove_values`.
+
+## Columns that live on the card, step 5
+
+On 2026-12-26, [step 5](DEVICE_COLUMNS.md#step-5-built-a-tables-constraints-and-its-lookup-columns-on-the-card).
+Read in Stwo's source, 2.3.0, and in tinygrad and the card's driver at the pins, while a
+table's constraints and lookup columns were moved onto the card.
+
+- **The prover's tables are all evaluated one way**: on the first coset of the domain their
+  columns are committed on, which is twice a table's rows. A row `offset` on is then `offset`
+  places round each half of that domain, forwards in the first half and backwards in the
+  second: `offset_bit_reversed_circle_domain_index`. Only a row before or after is read.
+- **The accumulator's column for a size is made by the proof library, as zeros in host
+  memory**, and each table of the size is handed it to add to. A table's kernels on the card
+  leave it there, and the next table reads it there. `finalize` lifts the columns of every
+  size and adds them, interpolates, and nothing else.
+- **`decommit` reads each column of a tree at every query in turn**, one column after
+  another, through `Column::at`. For every column of one length the rows are the same, in the
+  same order. Nothing tells a backend the queries beforehand.
+- **A read of one value from the card takes 6 microseconds**, and a copy of one value on the
+  card takes 3: measured. A proof asks for a hundred thousand values at the queries. Read one
+  at a time that is as long as fetching the columns whole was.
+- **The driver fills memory with one value**, `cuMemsetD32`, as it copies memory: a value
+  that is the same at every row is put there with nothing sent.
+- **tinygrad writes one kernel for a program of up to sixteen buffers, and two for one of
+  thirty-two.** A kernel that reads values from places of their own is therefore of sixteen.
+- **tinygrad writes a column's values at a neighbouring row as one kernel that reads a value
+  for each it writes**, at every size to 2^25, from two reshapes, two permutations and two
+  rolls. Writing one takes one to five seconds, the largest the longest.
+- **A lookup entry owns its columns**, in the prover's own code: two entries that read one
+  column of the trace each have their own copy. Sent to the card, each is sent.
+- **The prover gives each table an equal share of its threads for its lookup columns.** The
+  one tall table of the argmax segment has its running sum made on four threads, in 0.9
+  seconds. What that table's phase takes beyond its kernels is the prover's own code building
+  the entries, and it moves by seconds from one run to the next.
+
+Where the plan was changed by what was found:
+
+- **The running sum is not on the card.** Step 1 found that tinygrad can write it, a kernel
+  for each layer. With the fractions on the card the last column's two sums are what is left
+  of a table's lookup kernels, and for the tallest table measured they are under a second
+  on the CPU. The column is fetched for them.
+- **The queried rows are read together.** The plan had reads of one value "fetched together
+  by a kernel, if that is seconds". It was seconds, by arithmetic, before it was built.
+
+## Columns that live on the card, step 6 prepared
+
+On 2026-12-27, while [the measurement on a rented machine](DEVICE_COLUMNS.md#step-6-prepared-what-to-take-and-what-to-run)
+was prepared and tried here.
+
+- **tinygrad reads an environment variable named `PYTHON`**, as a number: a script that keeps
+  a Python's path under that name stops tinygrad with a complaint about an integer.
+- **`.cargo/config.toml` applies to what is built at or below its directory.** A crate beside
+  the repository, as the timing harness is, has none of the repository's flags unless it is
+  given them, and the proof library's SIMD backend is then built without AVX2: a third
+  slower here.
+- **`ldconfig` is not on every user's path.** Whether a library can be loaded is asked by
+  loading it.
+- **Each process loads a card's kernels anew**: a first proof that is not measured warms the
+  files it reads and nothing of the card.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),

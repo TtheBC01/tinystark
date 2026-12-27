@@ -20,7 +20,7 @@ use stwo::core::poly::circle::{CanonicCoset, CircleDomain};
 use stwo::core::poly::line::LineDomain;
 use stwo::prover::backend::simd::column::BaseColumn;
 use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::backend::{Backend, ColumnOps};
+use stwo::prover::backend::{Backend, Column};
 use stwo::prover::fri::FriOps;
 use stwo::prover::line::LineEvaluation;
 use stwo::prover::pcs::quotient_ops::AccumulatedNumerators;
@@ -29,7 +29,7 @@ use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo::prover::poly::BitReversedOrder;
 use stwo::prover::secure_column::SecureColumnByCoords;
 use stwo::prover::QuotientOps;
-use tinystark_prover::backend::{calls, TinygradBackend};
+use tinystark_prover::backend::{calls, ProverBackend, TinygradBackend};
 
 /// The largest domain of these tests, as a power of two.
 const TREE: u32 = 18;
@@ -50,8 +50,10 @@ fn held(words: &[u32]) -> BaseColumn {
     BaseColumn::from_cpu(&values)
 }
 
-fn words(column: &BaseColumn) -> Vec<u32> {
-    column.as_slice().iter().map(|value| value.0).collect()
+/// A column's values as the words they are held in, with nothing reduced,
+/// whichever backend's column it is.
+fn words(column: &impl Column<BaseField>) -> Vec<u32> {
+    column.to_cpu().iter().map(|value| value.0).collect()
 }
 
 /// Values below P, some of them zero and, if `with_p`, some held as P, two
@@ -75,16 +77,16 @@ fn four(rng: &mut Lcg, len: usize, with_p: bool) -> Four {
 
 fn secure<B>(coordinates: &Four) -> SecureColumnByCoords<B>
 where
-    B: Backend + ColumnOps<BaseField, Column = BaseColumn>,
+    B: ProverBackend,
 {
     SecureColumnByCoords {
-        columns: std::array::from_fn(|c| held(&coordinates[c])),
+        columns: std::array::from_fn(|c| B::column(held(&coordinates[c]))),
     }
 }
 
 fn four_of<B>(column: &SecureColumnByCoords<B>) -> Four
 where
-    B: Backend + ColumnOps<BaseField, Column = BaseColumn>,
+    B: ProverBackend,
 {
     std::array::from_fn(|c| words(&column.columns[c]))
 }
@@ -189,9 +191,9 @@ fn circles_are_folded(simd_tree: &TwiddleTree<SimdBackend>, tree: &TwiddleTree<T
 
 fn evaluation<B>(log_size: u32, values: &[u32]) -> CircleEvaluation<B, BaseField, BitReversedOrder>
 where
-    B: Backend + ColumnOps<BaseField, Column = BaseColumn>,
+    B: ProverBackend,
 {
-    CircleEvaluation::new(domain(log_size), held(values))
+    CircleEvaluation::new(domain(log_size), B::column(held(values)))
 }
 
 /// Sample points that each take some of the columns: all of them, a few,
@@ -318,7 +320,7 @@ fn quotients_are_combined(
             .collect();
         fn accumulated<B>(numerators: &[(Four, SecureField)]) -> Vec<AccumulatedNumerators<B>>
         where
-            B: Backend + ColumnOps<BaseField, Column = BaseColumn>,
+            B: ProverBackend,
         {
             numerators
                 .iter()
@@ -481,7 +483,7 @@ fn the_quotients_and_the_folds_are_timed_against_the_simd_backends() {
             .collect();
         fn accumulated<B>(numerators: &[(Four, SecureField)]) -> Vec<AccumulatedNumerators<B>>
         where
-            B: Backend + ColumnOps<BaseField, Column = BaseColumn>,
+            B: ProverBackend,
         {
             numerators
                 .iter()

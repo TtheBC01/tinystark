@@ -17,12 +17,12 @@ use stwo::core::fields::m31::{BaseField, P};
 use stwo::core::poly::circle::{CanonicCoset, CircleDomain};
 use stwo::prover::backend::simd::column::BaseColumn;
 use stwo::prover::backend::simd::SimdBackend;
-use stwo::prover::backend::{Backend, ColumnOps};
+use stwo::prover::backend::{Backend, Column};
 use stwo::prover::mempool::BaseColumnPool;
 use stwo::prover::poly::circle::{CircleCoefficients, CircleEvaluation, PolyOps};
 use stwo::prover::poly::twiddles::TwiddleTree;
 use stwo::prover::poly::BitReversedOrder;
-use tinystark_prover::backend::{calls, TinygradBackend};
+use tinystark_prover::backend::{calls, ProverBackend, TinygradBackend};
 
 /// The backend given the repository's pack, once for both tests: a pack
 /// given by one in the middle of the other's work would take the place of
@@ -44,8 +44,10 @@ fn held(words: &[u32]) -> BaseColumn {
     BaseColumn::from_cpu(&values)
 }
 
-fn words(column: &BaseColumn) -> Vec<u32> {
-    column.as_slice().iter().map(|value| value.0).collect()
+/// A column's values as the words they are held in, with nothing reduced,
+/// whichever backend's column it is.
+fn words(column: &impl Column<BaseField>) -> Vec<u32> {
+    column.to_cpu().iter().map(|value| value.0).collect()
 }
 
 fn trees<B: Backend + PolyOps>(log_size: u32) -> TwiddleTree<B> {
@@ -71,9 +73,9 @@ fn columns() -> Vec<(u32, Vec<u32>)> {
 
 fn evaluation<B>(log_size: u32, values: &[u32]) -> CircleEvaluation<B, BaseField, BitReversedOrder>
 where
-    B: Backend + ColumnOps<BaseField, Column = BaseColumn>,
+    B: ProverBackend,
 {
-    CircleEvaluation::new(domain(log_size), held(values))
+    CircleEvaluation::new(domain(log_size), B::column(held(values)))
 }
 
 #[test]
@@ -156,7 +158,7 @@ fn the_polynomial_operations_are_the_simd_backends() {
         for (((log_size, _), poly), evaluated) in all.iter().zip(&batch).zip(&evaluated) {
             let on = domain(log_size + log_blowup);
             let buffer = held(&vec![12345; on.size()]);
-            let made = TinygradBackend::evaluate_into(poly, on, &tree, buffer);
+            let made = TinygradBackend::evaluate_into(poly, on, &tree, buffer.into());
             assert!(
                 words(&made.values) == *evaluated,
                 "evaluate_into, 2^{log_size}"
@@ -167,11 +169,11 @@ fn the_polynomial_operations_are_the_simd_backends() {
             let pool = BaseColumnPool::<TinygradBackend>::new();
             // Some buffers of the pool's are used ones.
             for log_size in [3, 9, 16] {
-                pool.give_back(log_size, held(&vec![777; 1 << log_size]));
+                pool.give_back(log_size, held(&vec![777; 1 << log_size]).into());
             }
             let polys: Vec<CircleCoefficients<TinygradBackend>> = want
                 .iter()
-                .map(|coefficients| CircleCoefficients::new(held(coefficients)))
+                .map(|coefficients| CircleCoefficients::new(held(coefficients).into()))
                 .collect();
             let counted = pack.transformed();
             let made =

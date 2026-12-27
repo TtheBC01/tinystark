@@ -40,7 +40,7 @@ const BLOCK_LOG_ROWS: [u32; 3] = [12, 8, 4];
 pub(super) const MAX_DEVICE_LOG_ROWS: u32 = 22;
 
 /// How many columns a numerators kernel adds in a call, the most first.
-const NUMERATOR_COLUMNS: [usize; 3] = [16, 4, 1];
+pub(super) const NUMERATOR_COLUMNS: [usize; 3] = [16, 4, 1];
 
 /// A value of the extension field is four of the base field.
 const COORDINATES: usize = 4;
@@ -71,7 +71,7 @@ impl Fold {
     /// The twiddles a fold that writes `rows` values reads: a pair's own
     /// for a line; for a circle, the first of its line twiddles, from which
     /// the kernel makes each pair's.
-    const fn twiddles(self, rows: usize) -> usize {
+    pub(super) const fn twiddles(self, rows: usize) -> usize {
         match self {
             Self::Line => rows,
             Self::CircleIntoLine => rows / 2,
@@ -160,6 +160,28 @@ impl Ordered {
     /// Whether the kernel runs on a device other than the CPU.
     pub(super) const fn on_device(&self) -> bool {
         matches!(self.how, How::Card(_))
+    }
+
+    /// Launches a card's kernel on the card's memory: `output` is where it
+    /// writes, and `inputs` where each of the buffers it reads is, in the
+    /// driver's order. It does not wait for the kernel.
+    ///
+    /// Each address must be of memory of the card's that has the words the
+    /// kernel's manifest gives for it, and no input may be the output.
+    pub(super) fn launch(
+        &self,
+        session: &mut cuda::Session<'_>,
+        output: cuda::Address,
+        inputs: &[cuda::Address],
+    ) -> Result<(), String> {
+        let How::Card(kernel) = &self.how else {
+            return Err("a kernel of the CPU's was asked to read a device's memory".into());
+        };
+        assert_eq!(inputs.len(), self.order.len());
+        let mut addresses = Vec::with_capacity(inputs.len() + 1);
+        addresses.push(output);
+        addresses.extend(self.order.iter().map(|&which| inputs[usize::from(which)]));
+        session.launch(kernel, &addresses)
     }
 
     /// Launches the kernel on `inputs`, the buffers in the driver's order.
@@ -375,7 +397,7 @@ pub(super) fn block_log(rows: usize, has: impl Fn(u32) -> bool) -> Option<u32> {
 
 /// `rows` as a number of rows a kernel here can write: a power of two, 16
 /// at least.
-fn checked_rows(rows: usize, what: &str) -> Result<usize, String> {
+pub(super) fn checked_rows(rows: usize, what: &str) -> Result<usize, String> {
     if !rows.is_power_of_two() || rows < 1 << MIN_SECURE_LOG_ROWS {
         return Err(format!(
             "{what} of {rows} rows: a power of two of them, 16 at least"

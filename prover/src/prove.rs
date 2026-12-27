@@ -4559,7 +4559,7 @@ impl<'a> ModelProver<'a> {
         // has threads of its own for one table is told how many are left
         // over for each.
         let within_a_table = (threads / tables.len().max(1)).max(1);
-        let per_table: Vec<(Vec<Evaluation>, SecureField)> = in_order(
+        let per_table: Vec<(Vec<_>, SecureField)> = in_order(
             tables.len(),
             threads,
             |i| 1u64 << tables[i].log_size(),
@@ -4577,7 +4577,7 @@ impl<'a> ModelProver<'a> {
                         })
                         .collect()
                 };
-                let mut columns = Vec::new();
+                let mut columns: Vec<Evaluation> = Vec::new();
                 let running_sum = match *spec {
                     TableSpec::MatmulCheck { .. } => {
                         if !spec.check_shape().expect("a check table").single_row() {
@@ -4603,6 +4603,9 @@ impl<'a> ModelProver<'a> {
                     columns.extend(extension_evaluations(sum));
                 }
                 let entries = bus_entries(spec, &pre.tables[i], &main[i], running_sum.as_deref());
+                // The running columns are built here and handed to the
+                // backend. The lookup columns are the backend's own.
+                let mut columns: Vec<_> = columns.into_iter().map(on::<B>).collect();
                 let (logup, sum) =
                     B::lookup_columns(spec.log_size(), &entries, relation, within_a_table);
                 columns.extend(logup);
@@ -4618,7 +4621,7 @@ impl<'a> ModelProver<'a> {
         debug_assert_eq!(bus::tensor(n_ops as u32), output_tensor_id(n_ops as u32));
         channel.mix_felts(&claimed_sums);
         let mut tree_builder = commitment_scheme.tree_builder();
-        tree_builder.extend_evals(interaction.into_iter().map(on::<B>).collect());
+        tree_builder.extend_evals(interaction);
         tree_builder.commit(channel);
         timings.interaction = lap();
 
@@ -18378,6 +18381,42 @@ mod tests {
             assert!(after.0 > launches, "kernels launched on the device");
             assert!(after.1 > sent, "bytes sent to the device");
             assert!(after.2 > fetched, "bytes fetched from the device");
+        }
+
+        #[test]
+        fn on_a_device_a_proofs_constraints_and_lookup_columns_are_made_there() {
+            // With a device named whose pack has the kernels for them: a
+            // table's constraints are evaluated there from its columns
+            // where they are, and its lookup columns are made there. The
+            // pack counts the tables it did each for. Other tests prove at
+            // the same time, and only ever raise the counts.
+            use crate::kernels::{CPU, DEVICE_VARIABLE};
+            let named = std::env::var(DEVICE_VARIABLE)
+                .ok()
+                .filter(|device| !device.trim().is_empty() && device != CPU);
+            let f = argmax::fixture(1, 9, [1, 5], 12);
+            TinygradBackend::use_test_kernels();
+            let pack = TinygradBackend::kernels().unwrap();
+            let before = pack.device_tables();
+            let prover = prepared(&f, BackendChoice::Tinygrad);
+            let ours = prover.prove(&f.io, &f.traces).unwrap().to_bytes();
+            let after = pack.device_tables();
+            if named.is_none() {
+                assert_eq!(after, (0, 0));
+                return;
+            }
+            let simd = prepared(&f, BackendChoice::Simd);
+            assert!(ours == simd.prove(&f.io, &f.traces).unwrap().to_bytes());
+            // This model's tables are of 32 rows and more. A pack whose
+            // kernels are for that few rows has had the device do both; one
+            // for larger tables alone leaves these to the CPU's kernels.
+            let small = pack
+                .device_constraint_kernels()
+                .is_some_and(|(_, log_rows)| log_rows <= 6);
+            if small && pack.device_fractions(32) {
+                assert!(after.0 > before.0, "tables' constraints on the device");
+                assert!(after.1 > before.1, "tables' lookup columns on the device");
+            }
         }
 
         #[test]

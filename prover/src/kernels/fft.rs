@@ -31,6 +31,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::cuda;
+use super::resident::{self, CardColumn, Layout, Place, Placed};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// The smallest column the kernels are for: 2^5 values, which is the
@@ -51,7 +52,7 @@ const VECTOR_LOG: u32 = 4;
 const VECTOR: usize = 1 << VECTOR_LOG;
 /// Up to this size it holds a polynomial's coefficients in their natural
 /// order, and above it with its vectors transposed.
-const NATURAL_LOG_SIZE: u32 = 16;
+pub(super) const NATURAL_LOG_SIZE: u32 = 16;
 /// The most layers a pass above the lowest takes. With ten, the rows it
 /// gathers are runs of at least 16 values, a whole vector.
 const MAX_UPPER_LAYERS: u32 = BLOCK_LOG_SIZE - VECTOR_LOG;
@@ -684,6 +685,146 @@ impl KernelPack {
             && !self.device_layers.is_empty()
     }
 
+    /// Whether a device has every kernel that a transform of `2^log_size`
+    /// values takes, and so whether [`KernelPack::interpolate_on_device`]
+    /// or [`KernelPack::evaluate_on_device`] does one of that size: the
+    /// values interpolated, or the coefficients evaluated.
+    pub fn device_transforms(&self, direction: Direction, log_size: u32) -> bool {
+        self.card_transforms(direction, log_size)
+    }
+
+    /// The proof library's `interpolate` for one column of `2^log_size`
+    /// values, on a card: every layer is a launch over all of them, each
+    /// reading what the one before wrote. Returns the card's buffer that
+    /// the coefficients are in, in their natural order.
+    fn device_interpolate(
+        &self,
+        session: &mut cuda::Session<'_>,
+        sent: &mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
+        values: Read<'_>,
+        line: &[&[u32]],
+        inverse_size: u32,
+        log_size: u32,
+    ) -> Result<cuda::Buffer, String> {
+        let n = 1usize << log_size;
+        let twiddles = twiddles_on(sent, session, line)?;
+        // Two buffers written in turn, and the one factor.
+        let mut held: Vec<cuda::Buffer> = Vec::with_capacity(3);
+        let done = (|| -> Result<usize, String> {
+            for words in [n, n, 1] {
+                held.push(session.buffer(words)?);
+            }
+            let (turn, factor) = (&held[..2], &held[2]);
+            session.send(factor, 0, &[inverse_size])?;
+            // What the next launch reads, and which of the two it writes.
+            let (mut from, mut to) = match values {
+                Read::Host(values) => {
+                    session.send(&turn[0], 0, values)?;
+                    (turn[0].at(0), 1)
+                }
+                Read::Card(address) => (address, 0),
+            };
+            for layer in 0..log_size {
+                let kernel = &self.device_layers[&(Direction::Interpolate, log_size, layer)];
+                // Layer 0's kernel takes layer 1's twiddles.
+                let read = twiddles[layer.max(1) as usize - 1];
+                session.launch(kernel, &[turn[to].at(0), from, read])?;
+                from = turn[to].at(0);
+                to = 1 - to;
+            }
+            let kernel = &self.device_scales[&log_size];
+            session.launch(kernel, &[turn[to].at(0), from, factor.at(0)])?;
+            Ok(to)
+        })();
+        match done {
+            Ok(made) => {
+                let factor = held.pop().expect("three were taken");
+                let other = held.remove(1 - made);
+                session.release(factor);
+                session.release(other);
+                Ok(held.pop().expect("three were taken"))
+            }
+            Err(why) => {
+                for buffer in held {
+                    session.release(buffer);
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// The proof library's `evaluate_into` for one polynomial of
+    /// `2^log_size` coefficients, on a card: each of the smaller domains
+    /// that the domain is made of is every layer launched, the last of them
+    /// writing that domain's place. `coefficients` are in their natural
+    /// order. Returns the card's buffer that the evaluations are in.
+    fn device_evaluate(
+        &self,
+        session: &mut cuda::Session<'_>,
+        sent: &mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
+        coefficients: Read<'_>,
+        line: &[&[u32]],
+        log_size: u32,
+        domain_log_size: u32,
+    ) -> Result<cuda::Buffer, String> {
+        let n = 1usize << log_size;
+        let twiddles = twiddles_on(sent, session, line)?;
+        // The evaluations, and then what is given back: two buffers written
+        // in turn, and the coefficients if they were sent.
+        let mut held: Vec<cuda::Buffer> = Vec::with_capacity(4);
+        let done = (|| -> Result<(), String> {
+            for words in [1usize << domain_log_size, n, n] {
+                held.push(session.buffer(words)?);
+            }
+            let read = match coefficients {
+                Read::Host(natural) => {
+                    let buffer = session.buffer(n)?;
+                    held.push(buffer);
+                    session.send(&held[3], 0, natural)?;
+                    held[3].at(0)
+                }
+                Read::Card(address) => address,
+            };
+            let (evaluations, turn) = (&held[0], &held[1..3]);
+            for subdomain in 0..1usize << (domain_log_size - log_size) {
+                let mut from = read;
+                let mut to = 0;
+                for layer in (0..log_size).rev() {
+                    let kernel = &self.device_layers[&(Direction::Evaluate, log_size, layer)];
+                    // The subdomain's share of the layer's twiddles: layer
+                    // 0's kernel takes layer 1's.
+                    let of = layer.max(1);
+                    let share = 1u64 << (log_size - 1 - of);
+                    let read = twiddles[of as usize - 1] + 4 * share * subdomain as u64;
+                    // The last layer writes the subdomain's place.
+                    let target = if layer == 0 {
+                        evaluations.at(subdomain << log_size)
+                    } else {
+                        turn[to].at(0)
+                    };
+                    session.launch(kernel, &[target, from, read])?;
+                    from = target;
+                    to = 1 - to;
+                }
+            }
+            Ok(())
+        })();
+        let mut held = held.into_iter();
+        let evaluations = held.next();
+        for buffer in held {
+            session.release(buffer);
+        }
+        match (done, evaluations) {
+            (Ok(()), Some(evaluations)) => Ok(evaluations),
+            (done, evaluations) => {
+                if let Some(buffer) = evaluations {
+                    session.release(buffer);
+                }
+                Err(done.err().unwrap_or_else(|| "no buffer was taken".into()))
+            }
+        }
+    }
+
     /// The proof library's `interpolate` for one column, on a card: the
     /// values are sent, every layer is a launch over all of them, and the
     /// coefficients are fetched.
@@ -702,46 +843,28 @@ impl KernelPack {
             ));
         }
         check_line(&column.line, log_size)?;
-        let n = 1usize << log_size;
         if log_size <= NATURAL_LOG_SIZE {
             touch(column.coefficients, threads);
         }
         let session = &mut cuda::device()?.session()?;
-        let twiddles = twiddles_on(&mut card.sent, session, &column.line)?;
-        let turn = [session.buffer(n)?, session.buffer(n)?];
-        let factor = session.buffer(1)?;
-        let done = (|| -> Result<(), String> {
-            session.send(&turn[0], 0, column.values)?;
-            session.send(&factor, 0, &[column.inverse_size])?;
-            let mut from = 0;
-            for layer in 0..log_size {
-                let kernel = &self.device_layers[&(Direction::Interpolate, log_size, layer)];
-                // Layer 0's kernel takes layer 1's twiddles.
-                let read = twiddles[layer.max(1) as usize - 1];
-                session.launch(kernel, &[turn[1 - from].at(0), turn[from].at(0), read])?;
-                from = 1 - from;
-            }
-            let kernel = &self.device_scales[&log_size];
-            session.launch(
-                kernel,
-                &[turn[1 - from].at(0), turn[from].at(0), factor.at(0)],
-            )?;
-            from = 1 - from;
-            if log_size > NATURAL_LOG_SIZE {
-                // The coefficients are kept with their vectors transposed:
-                // fetched where the values were, which are working space,
-                // and moved from there.
-                session.fetch(&turn[from], 0, column.values)?;
-            } else {
-                session.fetch(&turn[from], 0, column.coefficients)?;
-            }
-            Ok(())
-        })();
-        let [one, other] = turn;
-        for buffer in [one, other, factor] {
-            session.release(buffer);
-        }
-        done?;
+        let made = self.device_interpolate(
+            session,
+            &mut card.sent,
+            Read::Host(column.values),
+            &column.line,
+            column.inverse_size,
+            log_size,
+        )?;
+        // The coefficients are kept with their vectors transposed: those of
+        // a large column are fetched where the values were, which are
+        // working space, and moved from there.
+        let fetched = if log_size > NATURAL_LOG_SIZE {
+            session.fetch(&made, 0, column.values)
+        } else {
+            session.fetch(&made, 0, column.coefficients)
+        };
+        session.release(made);
+        fetched?;
         if log_size > NATURAL_LOG_SIZE {
             transpose(column.values, column.coefficients, log_size, threads);
         }
@@ -751,8 +874,9 @@ impl KernelPack {
     }
 
     /// The proof library's `evaluate_into` for one polynomial, on a card:
-    /// the coefficients are sent once, and each of the smaller domains that
-    /// the domain is made of is every layer launched, and fetched.
+    /// the coefficients are sent, each of the smaller domains that the
+    /// domain is made of is every layer launched, and the evaluations are
+    /// fetched.
     fn card_evaluate(
         &self,
         column: &mut Evaluation<'_>,
@@ -767,53 +891,152 @@ impl KernelPack {
             ));
         }
         check_line(&column.line, domain_log_size)?;
-        let n = 1usize << log_size;
         touch(column.evaluations, threads);
-        // The coefficients in their natural order, which is how a kernel
-        // reads them.
         let Card { sent, natural } = card;
-        let natural: &[u32] = if log_size > NATURAL_LOG_SIZE {
-            natural.resize(n, 0);
-            transpose(column.coefficients, natural, log_size, threads);
-            natural
-        } else {
-            column.coefficients
-        };
-        let card = Sent(sent);
+        let natural = in_natural_order(column.coefficients, natural, log_size, threads);
         let session = &mut cuda::device()?.session()?;
-        let twiddles = twiddles_on(card.0, session, &column.line)?;
-        let coefficients = session.buffer(n)?;
-        let turn = [session.buffer(n)?, session.buffer(n)?];
-        let done = (|| -> Result<(), String> {
-            session.send(&coefficients, 0, natural)?;
-            for subdomain in 0..1usize << (domain_log_size - log_size) {
-                let mut from = coefficients.at(0);
-                let mut to = 0;
-                for layer in (0..log_size).rev() {
-                    let kernel = &self.device_layers[&(Direction::Evaluate, log_size, layer)];
-                    // The subdomain's share of the layer's twiddles: layer
-                    // 0's kernel takes layer 1's.
-                    let of = layer.max(1);
-                    let share = 1u64 << (log_size - 1 - of);
-                    let read = twiddles[of as usize - 1] + 4 * share * subdomain as u64;
-                    session.launch(kernel, &[turn[to].at(0), from, read])?;
-                    from = turn[to].at(0);
-                    to = 1 - to;
-                }
-                let into = &mut column.evaluations[subdomain << log_size..][..n];
-                session.fetch(&turn[1 - to], 0, into)?;
-            }
-            Ok(())
-        })();
-        let [one, other] = turn;
-        for buffer in [coefficients, one, other] {
-            session.release(buffer);
-        }
-        done?;
+        let made = self.device_evaluate(
+            session,
+            sent,
+            Read::Host(natural),
+            &column.line,
+            log_size,
+            domain_log_size,
+        )?;
+        let fetched = session.fetch(&made, 0, column.evaluations);
+        session.release(made);
+        fetched?;
         self.transformed[0].fetch_add(1 << domain_log_size, Ordering::Relaxed);
         self.device_work
             .fetch_add(1 << domain_log_size, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The proof library's `interpolate` for each of `columns`, on the
+    /// device, one after another: each read where it is, and its
+    /// coefficients left on the device as a column that stays there, in
+    /// their natural order. Nothing is fetched.
+    ///
+    /// Every column must be of a size [`KernelPack::device_transforms`]
+    /// says the device interpolates.
+    pub fn interpolate_on_device(
+        &self,
+        columns: &[DeviceInterpolation<'_>],
+    ) -> Result<Vec<CardColumn>, String> {
+        let card = cuda::device()?;
+        let mut shared = Card {
+            sent: Vec::new(),
+            natural: Vec::new(),
+        };
+        let mut made = Vec::with_capacity(columns.len());
+        let done = columns.iter().try_for_each(|column| -> Result<(), String> {
+            let n = column.values.rows();
+            let log_size = log_size_of(n, "values to interpolate")?;
+            if !self.card_transforms(Direction::Interpolate, log_size) {
+                return Err(format!(
+                    "the device has no kernels to interpolate 2^{log_size} values"
+                ));
+            }
+            check_line(&column.line, log_size)?;
+            // Asked where it is now, and held there until its kernels are
+            // launched: a column of the call that was done before may have
+            // been moved out for this one.
+            let place = column.values.place(Layout::Held);
+            let values = match &place {
+                Place::Host(values) => Read::Host(values),
+                Place::Card(pinned) => {
+                    assert!(pinned.layout().is(Layout::Held, n));
+                    Read::Card(pinned.address())
+                }
+            };
+            let session = &mut card.session()?;
+            resident::make_room(session, 4 * n)?;
+            let buffer = self.device_interpolate(
+                session,
+                &mut shared.sent,
+                values,
+                &column.line,
+                column.inverse_size,
+                log_size,
+            )?;
+            made.push(CardColumn::keep(session, buffer, Layout::Natural));
+            self.transformed[1].fetch_add(1 << log_size, Ordering::Relaxed);
+            self.device_work.fetch_add(1 << log_size, Ordering::Relaxed);
+            Ok(())
+        });
+        shared.release();
+        done?;
+        resident::settle(&mut card.session()?)?;
+        card.failure()?;
+        Ok(made)
+    }
+
+    /// The proof library's `evaluate_into` for each of `columns`, on the
+    /// device, one after another: the coefficients read where they are,
+    /// and the evaluations left on the device as a column that stays
+    /// there. Nothing is fetched.
+    ///
+    /// Every polynomial must be of a size [`KernelPack::device_transforms`]
+    /// says the device evaluates. One that is on the device is read there
+    /// if it is in its natural order, as
+    /// [`KernelPack::interpolate_on_device`] leaves one.
+    pub fn evaluate_on_device(
+        &self,
+        columns: &[DeviceEvaluation<'_>],
+        threads: usize,
+    ) -> Result<Vec<CardColumn>, String> {
+        let card = cuda::device()?;
+        let mut shared = Card {
+            sent: Vec::new(),
+            natural: Vec::new(),
+        };
+        let mut made = Vec::with_capacity(columns.len());
+        let done = columns.iter().try_for_each(|column| -> Result<(), String> {
+            let n = column.coefficients.rows();
+            let log_size = log_size_of(n, "coefficients to evaluate")?;
+            let domain_log_size = column.domain_log_size;
+            if !(log_size..=MAX_LOG_SIZE).contains(&domain_log_size) {
+                return Err(format!(
+                    "2^{log_size} coefficients for a domain of 2^{domain_log_size} points"
+                ));
+            }
+            if !self.card_transforms(Direction::Evaluate, log_size) {
+                return Err(format!(
+                    "the device has no kernels to evaluate 2^{log_size} coefficients"
+                ));
+            }
+            check_line(&column.line, domain_log_size)?;
+            let Card { sent, natural } = &mut shared;
+            // As for a column to interpolate: asked where it is now.
+            let place = column.coefficients.place(Layout::Natural);
+            let coefficients = match &place {
+                Place::Host(held) => Read::Host(in_natural_order(held, natural, log_size, threads)),
+                Place::Card(pinned) => {
+                    assert!(pinned.layout().is(Layout::Natural, n));
+                    Read::Card(pinned.address())
+                }
+            };
+            let session = &mut card.session()?;
+            resident::make_room(session, 4 << domain_log_size)?;
+            let buffer = self.device_evaluate(
+                session,
+                sent,
+                coefficients,
+                &column.line,
+                log_size,
+                domain_log_size,
+            )?;
+            made.push(CardColumn::keep(session, buffer, Layout::Held));
+            self.transformed[0].fetch_add(1 << domain_log_size, Ordering::Relaxed);
+            self.device_work
+                .fetch_add(1 << domain_log_size, Ordering::Relaxed);
+            Ok(())
+        });
+        shared.release();
+        done?;
+        resident::settle(&mut card.session()?)?;
+        card.failure()?;
+        Ok(made)
     }
 
     /// Each column through a transform, by the device and the CPU's kernels
@@ -1015,6 +1238,54 @@ impl KernelPack {
     }
 }
 
+/// One column to interpolate on a device, where it is.
+pub struct DeviceInterpolation<'a> {
+    /// The evaluations on the domain, as [`Interpolation::values`]. They
+    /// are read, and are left as they were.
+    pub values: &'a dyn Placed,
+    /// As [`Interpolation::line`].
+    pub line: Vec<&'a [u32]>,
+    /// As [`Interpolation::inverse_size`].
+    pub inverse_size: u32,
+}
+
+/// One polynomial to evaluate on a device, where it is.
+pub struct DeviceEvaluation<'a> {
+    /// The coefficients: in the prover's memory in the order the proof
+    /// library's SIMD backend keeps them in, or on the device in their
+    /// natural order.
+    pub coefficients: &'a dyn Placed,
+    /// The size of the domain the evaluations are on, as a power of two:
+    /// the size of the polynomial, or more.
+    pub domain_log_size: u32,
+    /// As [`Evaluation::line`].
+    pub line: Vec<&'a [u32]>,
+}
+
+/// What a transform on a card reads: values that are sent to it, or values
+/// that are there.
+enum Read<'a> {
+    Host(&'a [u32]),
+    Card(cuda::Address),
+}
+
+/// A polynomial's coefficients in their natural order, which is how a
+/// kernel reads them: as they are held, or moved into `natural` if they are
+/// held with their vectors transposed.
+fn in_natural_order<'a>(
+    held: &'a [u32],
+    natural: &'a mut Vec<u32>,
+    log_size: u32,
+    threads: usize,
+) -> &'a [u32] {
+    if log_size <= NATURAL_LOG_SIZE {
+        return held;
+    }
+    natural.resize(held.len(), 0);
+    transpose(held, natural, log_size, threads);
+    natural
+}
+
 /// What the columns of one call share on a card. The card itself is this
 /// thread's while a column is on it, and any thread's between two.
 struct Card {
@@ -1026,9 +1297,6 @@ struct Card {
     /// A polynomial's coefficients in their natural order.
     natural: Vec<u32>,
 }
-
-/// The twiddles a call has sent to a card, to be added to.
-struct Sent<'a>(&'a mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>);
 
 /// Where a line's first slice is in the prover's memory, and how many
 /// slices it has.
@@ -1084,20 +1352,32 @@ impl Card {
 /// first written. A copy from a card would be those first writes, one page
 /// after another inside the driver, and for a large column that took longer
 /// than the copy. Here they are many threads' at once.
-fn touch(values: &mut [u32], threads: usize) {
+pub(super) fn touch(values: &mut [u32], threads: usize) {
+    // SAFETY: a slice borrowed uniquely is good for writing all of itself.
+    unsafe { touch_unwritten(values.as_mut_ptr(), values.len(), threads) }
+}
+
+/// [`touch`] for memory that nothing has been written to yet.
+///
+/// # Safety
+///
+/// `values` is good for writing `len` words, which nothing else reads or
+/// writes during the call.
+pub(super) unsafe fn touch_unwritten(values: *mut u32, len: usize, threads: usize) {
     const PAGE: usize = 1 << 10;
-    if values.len() < PAGE << 6 {
+    if len < PAGE << 6 {
         return;
     }
-    let each = values
-        .len()
-        .div_ceil(threads.clamp(1, 16))
-        .next_multiple_of(PAGE);
+    let each = len.div_ceil(threads.clamp(1, 16)).next_multiple_of(PAGE);
+    let values = Shared(values);
     std::thread::scope(|scope| {
-        for run in values.chunks_mut(each) {
+        for from in (0..len).step_by(each) {
             scope.spawn(move || {
-                for page in run.chunks_mut(PAGE) {
-                    page[0] = 0;
+                let values = values.get();
+                for page in (from..(from + each).min(len)).step_by(PAGE) {
+                    // SAFETY: the caller's: a place inside the `len` words,
+                    // and each thread has its own run of them.
+                    unsafe { values.add(page).write(0) };
                 }
             });
         }
@@ -1107,7 +1387,7 @@ fn touch(values: &mut [u32], threads: usize) {
 /// `from`'s vectors of 16 in `to`, each where the proof library's
 /// `transpose_vecs` puts it: the same move takes coefficients from the order
 /// they are kept in to their natural order, and back.
-fn transpose(from: &[u32], to: &mut [u32], log_size: u32, threads: usize) {
+pub(super) fn transpose(from: &[u32], to: &mut [u32], log_size: u32, threads: usize) {
     let bits = log_size - VECTOR_LOG;
     let each = (to.len() / threads.clamp(1, 16)).next_multiple_of(1 << 12);
     std::thread::scope(|scope| {
