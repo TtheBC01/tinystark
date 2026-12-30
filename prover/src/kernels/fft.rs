@@ -30,7 +30,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::cuda;
+use super::card;
 use super::resident::{self, CardColumn, Layout, Place, Placed};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
@@ -699,17 +699,17 @@ impl KernelPack {
     /// the coefficients are in, in their natural order.
     fn device_interpolate(
         &self,
-        session: &mut cuda::Session<'_>,
-        sent: &mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
+        session: &mut card::Session<'_>,
+        sent: &mut Vec<(Key, card::Buffer, Vec<card::Address>)>,
         values: Read<'_>,
         line: &[&[u32]],
         inverse_size: u32,
         log_size: u32,
-    ) -> Result<cuda::Buffer, String> {
+    ) -> Result<card::Buffer, String> {
         let n = 1usize << log_size;
         let twiddles = twiddles_on(sent, session, line)?;
         // Two buffers written in turn, and the one factor.
-        let mut held: Vec<cuda::Buffer> = Vec::with_capacity(3);
+        let mut held: Vec<card::Buffer> = Vec::with_capacity(3);
         let done = (|| -> Result<usize, String> {
             for words in [n, n, 1] {
                 held.push(session.buffer(words)?);
@@ -760,18 +760,18 @@ impl KernelPack {
     /// order. Returns the card's buffer that the evaluations are in.
     fn device_evaluate(
         &self,
-        session: &mut cuda::Session<'_>,
-        sent: &mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
+        session: &mut card::Session<'_>,
+        sent: &mut Vec<(Key, card::Buffer, Vec<card::Address>)>,
         coefficients: Read<'_>,
         line: &[&[u32]],
         log_size: u32,
         domain_log_size: u32,
-    ) -> Result<cuda::Buffer, String> {
+    ) -> Result<card::Buffer, String> {
         let n = 1usize << log_size;
         let twiddles = twiddles_on(sent, session, line)?;
         // The evaluations, and then what is given back: two buffers written
         // in turn, and the coefficients if they were sent.
-        let mut held: Vec<cuda::Buffer> = Vec::with_capacity(4);
+        let mut held: Vec<card::Buffer> = Vec::with_capacity(4);
         let done = (|| -> Result<(), String> {
             for words in [1usize << domain_log_size, n, n] {
                 held.push(session.buffer(words)?);
@@ -794,8 +794,8 @@ impl KernelPack {
                     // The subdomain's share of the layer's twiddles: layer
                     // 0's kernel takes layer 1's.
                     let of = layer.max(1);
-                    let share = 1u64 << (log_size - 1 - of);
-                    let read = twiddles[of as usize - 1] + 4 * share * subdomain as u64;
+                    let share = 1usize << (log_size - 1 - of);
+                    let read = twiddles[of as usize - 1].further(share * subdomain);
                     // The last layer writes the subdomain's place.
                     let target = if layer == 0 {
                         evaluations.at(subdomain << log_size)
@@ -846,7 +846,7 @@ impl KernelPack {
         if log_size <= NATURAL_LOG_SIZE {
             touch(column.coefficients, threads);
         }
-        let session = &mut cuda::device()?.session()?;
+        let session = &mut card::device()?.session()?;
         let made = self.device_interpolate(
             session,
             &mut card.sent,
@@ -894,7 +894,7 @@ impl KernelPack {
         touch(column.evaluations, threads);
         let Card { sent, natural } = card;
         let natural = in_natural_order(column.coefficients, natural, log_size, threads);
-        let session = &mut cuda::device()?.session()?;
+        let session = &mut card::device()?.session()?;
         let made = self.device_evaluate(
             session,
             sent,
@@ -923,7 +923,7 @@ impl KernelPack {
         &self,
         columns: &[DeviceInterpolation<'_>],
     ) -> Result<Vec<CardColumn>, String> {
-        let card = cuda::device()?;
+        let card = card::device()?;
         let mut shared = Card {
             sent: Vec::new(),
             natural: Vec::new(),
@@ -985,7 +985,7 @@ impl KernelPack {
         columns: &[DeviceEvaluation<'_>],
         threads: usize,
     ) -> Result<Vec<CardColumn>, String> {
-        let card = cuda::device()?;
+        let card = card::device()?;
         let mut shared = Card {
             sent: Vec::new(),
             natural: Vec::new(),
@@ -1266,7 +1266,7 @@ pub struct DeviceEvaluation<'a> {
 /// that are there.
 enum Read<'a> {
     Host(&'a [u32]),
-    Card(cuda::Address),
+    Card(card::Address),
 }
 
 /// A polynomial's coefficients in their natural order, which is how a
@@ -1293,7 +1293,7 @@ struct Card {
     /// the prover's memory and how many slices there are: columns of one
     /// domain are given the same slices, which are borrowed for the whole
     /// call. With each, where each layer's are on the card.
-    sent: Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
+    sent: Vec<(Key, card::Buffer, Vec<card::Address>)>,
     /// A polynomial's coefficients in their natural order.
     natural: Vec<u32>,
 }
@@ -1310,10 +1310,10 @@ type Key = (*const u32, usize);
 /// length, and so does a smaller domain's share of it: what is read
 /// together lies together.
 fn twiddles_on(
-    sent: &mut Vec<(Key, cuda::Buffer, Vec<cuda::Address>)>,
-    session: &mut cuda::Session<'_>,
+    sent: &mut Vec<(Key, card::Buffer, Vec<card::Address>)>,
+    session: &mut card::Session<'_>,
     line: &[&[u32]],
-) -> Result<Vec<cuda::Address>, String> {
+) -> Result<Vec<card::Address>, String> {
     let key = (line[0].as_ptr(), line.len());
     if let Some((_, _, places)) = sent.iter().find(|(was, ..)| *was == key) {
         return Ok(places.clone());
@@ -1337,7 +1337,7 @@ impl Card {
         if self.sent.is_empty() {
             return;
         }
-        if let Ok(mut session) = cuda::device().and_then(cuda::Device::session) {
+        if let Ok(mut session) = card::device().and_then(card::Device::session) {
             for (_, buffer, _) in self.sent {
                 session.release(buffer);
             }
@@ -1411,7 +1411,7 @@ mod tests {
     /// by where they are in the prover's memory. Two domains of one size
     /// share none: each column has its own domain's.
     ///
-    /// Run with a device named, as `tests/kernels_cuda.rs` says. Without
+    /// Run with a device named, as `tests/kernels_device.rs` says. Without
     /// one there is no card to send them to.
     #[test]
     fn a_cards_twiddles_are_those_of_a_columns_own_domain() {

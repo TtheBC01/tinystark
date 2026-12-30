@@ -196,7 +196,9 @@ BACKEND_SIMD = "simd"
 BACKEND_TINYGRAD = "tinygrad"
 BACKENDS = (BACKEND_SIMD, BACKEND_TINYGRAD)
 # The devices the tinygrad backend's kernels can run on, by tinygrad's names
-# for them.
+# for them: those the prover has a loader for. A kernel pack can be written
+# for one more, Metal, which the prover does not load yet
+# (``tinystark.kernels.DEVICES``, ``docs/METAL_LOADER.md``).
 DEVICES = ("CPU", "CUDA")
 # Where a model set up for the tinygrad backend keeps its kernel pack, in
 # its directory.

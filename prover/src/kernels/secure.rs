@@ -22,7 +22,7 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 
 use super::blake2s::lifted;
-use super::cuda;
+use super::card;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// The fewest rows a kernel here writes, as a power of two: the proof
@@ -93,14 +93,14 @@ enum How {
     Function(Shared<*mut c_void>),
     /// A kernel of a pack for a card: its buffers are sent, and what it
     /// wrote is fetched.
-    Card(cuda::Kernel),
+    Card(card::Kernel),
 }
 
 /// What a run of calls that each read what the one before wrote keeps
 /// between them. On the CPU it is nothing; on a card it is what was written,
 /// which then never leaves the card until the run's last call.
 #[derive(Default)]
-pub(super) struct Chain(cuda::Chain);
+pub(super) struct Chain(card::Chain);
 
 impl std::fmt::Debug for Ordered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -149,7 +149,7 @@ impl Ordered {
 
     /// A kernel of a pack for a card, which reads as many buffers as
     /// `order` has.
-    pub(super) fn on_card(kernel: cuda::Kernel, order: Vec<u8>) -> Self {
+    pub(super) fn on_card(kernel: card::Kernel, order: Vec<u8>) -> Self {
         assert_eq!(kernel.sizes().len(), order.len() + 1);
         Self {
             how: How::Card(kernel),
@@ -170,9 +170,9 @@ impl Ordered {
     /// kernel's manifest gives for it, and no input may be the output.
     pub(super) fn launch(
         &self,
-        session: &mut cuda::Session<'_>,
-        output: cuda::Address,
-        inputs: &[cuda::Address],
+        session: &mut card::Session<'_>,
+        output: card::Address,
+        inputs: &[card::Address],
     ) -> Result<(), String> {
         let How::Card(kernel) = &self.how else {
             return Err("a kernel of the CPU's was asked to read a device's memory".into());
@@ -226,7 +226,7 @@ impl Ordered {
                     .iter()
                     .map(|&which| inputs[usize::from(which)])
                     .collect();
-                match cuda::device() {
+                match card::device() {
                     // SAFETY: the caller's, with the inputs in the
                     // function's own order.
                     Ok(device) => unsafe {

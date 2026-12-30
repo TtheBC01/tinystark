@@ -71,7 +71,7 @@ def card_prover(prover_binary, tmp_path, monkeypatch, nvrtc):
 
 
 def test_a_device_is_named_or_left_out(prover_binary, tmp_path):
-    for name in ("cuda", "GPU", "METAL", ""):
+    for name in ("cuda", "GPU", "WEBGPU", ""):
         with pytest.raises(ValueError, match="device must be one of"):
             st.Prover(prover_binary, backend="tinygrad", device=name)
         with pytest.raises(ValueError, match="device must be one of"):
@@ -79,6 +79,17 @@ def test_a_device_is_named_or_left_out(prover_binary, tmp_path):
         with pytest.raises(ValueError, match="device must be one of"):
             kernels.write_pack(tmp_path / "pack", device=name)
     assert not (tmp_path / "pack").exists()
+    # Metal is a device a pack is written for, and not yet one a prover runs
+    # on: the prover has no loader for it (docs/METAL_LOADER.md).
+    assert "METAL" in kernels.DEVICES and "METAL" not in st.bridge.DEVICES
+    with pytest.raises(ValueError, match="device must be one of"):
+        st.Prover(prover_binary, backend="tinygrad", device="METAL")
+    with pytest.raises(ValueError, match="device must be one of"):
+        st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device="METAL")
+    with pytest.raises(ValueError, match="device must be one of"):
+        st.setup(st.export(a_model()[0], (9,)), tmp_path / "model", parameters="insecure-test",
+                 prover=st.Prover(prover_binary), backend="tinygrad", device="METAL")  # fmt: skip
+    assert not (tmp_path / "model" / "kernels").exists()
     # A device is the tinygrad backend's alone.
     for name in (None, "simd"):
         with pytest.raises(ValueError, match="a device is the tinygrad backend's"):

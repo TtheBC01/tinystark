@@ -20,7 +20,7 @@
 //! - **Nothing is computed here.** A column moved out is the bytes the card
 //!   held, in the order the host holds them.
 //!
-//! One lock is the card's, [`cuda::Session`], and each column has its own
+//! One lock is the card's, [`card::Session`], and each column has its own
 //! for where its values are. A thread takes the card's first and a column's
 //! second, always, or a column's alone.
 
@@ -32,7 +32,7 @@ use stwo::core::fields::m31::BaseField;
 use stwo::prover::backend::simd::column::BaseColumn;
 use stwo::prover::backend::Column;
 
-use super::cuda::{self, Address, Buffer, Session};
+use super::card::{self, Address, Buffer, Session};
 use super::fft;
 use super::secure::{order_of, Ordered};
 use super::{ArgumentJson, KernelJson, KernelPack, Wanted};
@@ -178,7 +178,7 @@ impl Drop for Resident {
         if let Where::Card(buffer) = std::mem::replace(state, Where::Gone) {
             // Not given back here: the thread that drops a column may hold
             // the card.
-            if let Ok(card) = cuda::device() {
+            if let Ok(card) = card::device() {
                 card.drop_later(buffer, Some(self.id));
             }
         }
@@ -264,7 +264,7 @@ pub struct DeviceColumns {
 
 /// What the card's columns are taking now.
 pub(super) fn columns() -> Result<DeviceColumns, String> {
-    let mut session = cuda::device()?.session()?;
+    let mut session = card::device()?.session()?;
     let list = session.columns();
     Ok(DeviceColumns {
         columns: list.columns.len(),
@@ -281,7 +281,7 @@ pub(super) fn columns() -> Result<DeviceColumns, String> {
 /// Changes how many bytes of the card's memory its columns may take, and
 /// moves out those that are over it.
 pub(super) fn set_budget(bytes: usize) -> Result<(), String> {
-    let mut session = cuda::device()?.session()?;
+    let mut session = card::device()?.session()?;
     session.columns().budget = bytes;
     settle(&mut session)?;
     let list = session.columns();
@@ -426,7 +426,7 @@ impl CardColumn {
     /// The values where they are on the card, if they are there still: the
     /// column stays until what is returned is dropped.
     pub fn pin(&self) -> Result<Option<Pinned<'_>>, String> {
-        let mut session = cuda::device()?.session()?;
+        let mut session = card::device()?.session()?;
         let state = self.0.state();
         let Where::Card(buffer) = &*state else {
             return Ok(None);
@@ -458,7 +458,7 @@ impl CardColumn {
             fft::touch(words_of_mut(&mut made), threads);
             made
         });
-        let mut session = cuda::device()?.session()?;
+        let mut session = card::device()?.session()?;
         let mut state = self.0.state();
         match std::mem::replace(&mut *state, Where::Gone) {
             Where::Card(buffer) => {
@@ -494,7 +494,7 @@ impl CardColumn {
         if rows.is_empty() || !self.0.layout.is(Layout::Held, self.0.words) {
             return Ok(rows.is_empty().then(Vec::new));
         }
-        let mut session = cuda::device()?.session()?;
+        let mut session = card::device()?.session()?;
         let state = self.0.state();
         let Where::Card(buffer) = &*state else {
             return Ok(None);
@@ -540,7 +540,7 @@ impl CardColumn {
         if !self.0.layout.is(Layout::Held, self.0.words) {
             return Ok(None);
         }
-        let session = cuda::device()?.session()?;
+        let session = card::device()?.session()?;
         let state = self.0.state();
         let Where::Card(buffer) = &*state else {
             return Ok(None);
@@ -661,7 +661,7 @@ impl CardWords {
 
 impl Drop for CardWords {
     fn drop(&mut self) {
-        if let (Some(buffer), Ok(card)) = (self.0.take(), cuda::device()) {
+        if let (Some(buffer), Ok(card)) = (self.0.take(), card::device()) {
             card.drop_later(buffer, None);
         }
     }
@@ -701,7 +701,7 @@ mod tests {
     /// The card is not filled to see it: the test has it say that it is
     /// full, to the test's own thread, once its columns hold so much.
     ///
-    /// Run with a device named, as `tests/kernels_cuda.rs` says. Without
+    /// Run with a device named, as `tests/kernels_device.rs` says. Without
     /// one there is no card.
     #[test]
     fn a_card_with_no_memory_left_moves_columns_out_and_they_are_the_columns() {
@@ -711,7 +711,7 @@ mod tests {
             eprintln!("no device is named: not run");
             return;
         }
-        let card = cuda::device().unwrap();
+        let card = card::device().unwrap();
         // Of a size no other test's buffers are: a buffer some launch gave
         // back is handed out again before the card is asked for memory, and
         // then the card is not found to be full.
@@ -722,7 +722,7 @@ mod tests {
         struct Budget(usize);
         impl Drop for Budget {
             fn drop(&mut self) {
-                if let Ok(mut session) = cuda::device().and_then(cuda::Device::session) {
+                if let Ok(mut session) = card::device().and_then(card::Device::session) {
                     session.columns().budget = self.0;
                 }
             }
@@ -744,10 +744,10 @@ mod tests {
         let kept = |column: usize, words: usize, full: bool| {
             let mut session = card.session().unwrap();
             if full {
-                cuda::FULL_AT.set(Some(session.columns().held()));
+                card::FULL_AT.set(Some(session.columns().held()));
             }
             let buffer = session.buffer(words);
-            cuda::FULL_AT.set(None);
+            card::FULL_AT.set(None);
             let buffer = buffer.unwrap();
             let values: Vec<u32> = (0..words).map(|at| value(column, at)).collect();
             session.send(&buffer, 0, &values).unwrap();

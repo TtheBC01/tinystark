@@ -47,12 +47,24 @@ same. A constraint's kernel is for the shape of a constraint, which the
 prover names: a pack has one for each shape its model's tables have.
 
 **A pack for another device** is written beside the CPU's, in a directory of
-the device's name. So far the one other device is a CUDA card:
+the device's name. For a CUDA card:
 
 - ``cuda/kernels.ptx``: each kernel as the PTX that NVRTC, the CUDA
   toolkit's compiler, makes of what tinygrad writes for a card;
 - ``cuda/kernels.json``: as the CPU's manifest, and for each kernel how many
   threads it is launched as and where its image is in the other file.
+
+For the GPU of a Mac, which tinygrad names ``METAL``:
+
+- ``metal/kernels.mtlb``: each kernel as the Metal library that macOS's
+  compiler makes of what tinygrad writes in Metal's shading language;
+- ``metal/kernels.json``: the same manifest, which says besides the version
+  of that language the kernels were compiled as.
+
+A device's kernels are compiled where the pack is written, by the device's
+own compiler: NVRTC for a card, and for Metal the compiler macOS has, so
+that a Metal pack is written on a Mac. The prover has no loader for Metal
+yet: ``docs/METAL_LOADER.md``.
 
 The programs are the same ones. A card's kernel is for many more rows than
 the CPU's: a launch and the moving of its values cost tens of microseconds
@@ -69,6 +81,7 @@ a card. The lookup argument's sums are the CPU's kernels' either way.
 
     python -m tinystark kernels <pack dir> [--constraints <file>]
         [--device CUDA [--arch sm_86] [--min-log-rows N] [--max-log-size N]]
+    python -m tinystark kernels <pack dir> --device METAL
 """
 
 from __future__ import annotations
@@ -93,11 +106,17 @@ MANIFEST_FILE = "kernels.json"
 # and has the kernels that are worth a trip to the device.
 CPU = "CPU"
 CUDA = "CUDA"
-DEVICES = (CPU, CUDA)
-DEVICE_DIRECTORIES = {CUDA: "cuda"}
-# A CUDA pack's kernels, each as the PTX the card's driver loads, one after
-# another.
-IMAGE_FILE = "kernels.ptx"
+METAL = "METAL"
+DEVICES = (CPU, CUDA, METAL)
+DEVICE_DIRECTORIES = {CUDA: "cuda", METAL: "metal"}
+# What a device's kernels are in its pack, as the pack's manifest says it:
+# for a card the PTX its driver loads, and for Metal the libraries that
+# Metal loads, which begin with these four letters.
+DEVICE_LANGUAGES = {CUDA: "PTX", METAL: "MTLB"}
+# The file of a device's pack that holds them, one after another.
+DEVICE_IMAGE_FILES = {CUDA: "kernels.ptx", METAL: "kernels.mtlb"}
+# A CUDA pack's.
+IMAGE_FILE = DEVICE_IMAGE_FILES[CUDA]
 
 # The field: integers modulo 2^31 - 1.
 P = (1 << 31) - 1
@@ -1243,6 +1262,76 @@ class NoCompiler(RuntimeError):
     this machine."""
 
 
+def metal_arch() -> str:
+    """The family of this Mac's GPU, as tinygrad names it: ``Apple9``. Where
+    tinygrad finds no Metal there is none, and no Metal pack is written."""
+    try:
+        from tinygrad import Device
+
+        return str(Device[METAL].arch)
+    except (AttributeError, OSError, ImportError, RuntimeError) as error:
+        raise NoCompiler(
+            "the kernels for Metal are compiled by the Metal compiler of macOS, and tinygrad "
+            f"found no Metal on this machine: a Metal pack is written on a Mac ({error})"
+        ) from None
+
+
+def metal_language_version(macos: str | None = None) -> str:
+    """The version of Metal's shading language that tinygrad has a kernel
+    compiled as, which goes by the version of macOS: this machine's, or the
+    one given.
+
+    tinygrad does not say which it chose. This is its own rule, as its
+    ``MetalCompiler.compile`` has it at the version this package pins, and a
+    test holds the two together."""
+    macos = platform.mac_ver()[0] if macos is None else macos
+    try:
+        major = int(macos.split(".")[0])
+    except ValueError:
+        raise NoCompiler(
+            f"a Metal pack is written on a Mac, and this machine's macOS is {macos!r}"
+        ) from None
+    if major >= 26:
+        return "metal4.0"
+    if major >= 14:
+        return "metal3.1"
+    if major >= 13:
+        return "metal3.0"
+    return "macos-metal2.0"
+
+
+@functools.lru_cache(maxsize=None)
+def _metal_renderer(arch: str):
+    """tinygrad's renderer for Metal, with the compiler it hands a kernel
+    to: the one macOS has. The GPU is not asked to do anything."""
+    from tinygrad.renderer import Target
+
+    try:
+        from tinygrad.renderer.cstyle import MetalRenderer
+
+        return MetalRenderer(Target(device="METAL", renderer="METAL", arch=arch))
+    except (AttributeError, OSError, ImportError) as error:
+        raise NoCompiler(
+            "the kernels for Metal are compiled by the Metal compiler of macOS, which tinygrad "
+            f"did not find on this machine: a Metal pack is written on a Mac ({error})"
+        ) from None
+
+
+def _arch(device: str, arch: str | None) -> str:
+    """What a device's kernels are compiled for: ``arch``, or this machine's
+    own where none is given."""
+    if arch:
+        return arch
+    return metal_arch() if device == METAL else cuda_arch()
+
+
+def _device_renderer(device: str, arch: str):
+    """tinygrad's renderer for a device other than the CPU, with the
+    compiler it hands a kernel to. The device is one a kernel's sizes were
+    found for, which is where a name that is no device's is refused."""
+    return _metal_renderer(arch) if device == METAL else _cuda_renderer(arch)
+
+
 @functools.lru_cache(maxsize=None)
 def _cuda_renderer(arch: str):
     """tinygrad's renderer for CUDA, with the compiler it hands a kernel to:
@@ -1295,7 +1384,7 @@ def _render(
     from tinygrad.helpers import Context
     from tinygrad.uop.ops import Ops, ProgramInfo, UOp
 
-    renderer = _c_renderer() if device == CPU else _cuda_renderer(arch or cuda_arch())
+    renderer = _c_renderer() if device == CPU else _device_renderer(device, _arch(device, arch))
     with Context(ALLOW_DEVICE_USAGE=0, NUM_CPU_THREADS=1):
         linear, variables = output.linear_with_vars()
         if len(linear.src) != 1 or variables:
@@ -1371,8 +1460,9 @@ def _kernel(
     device: str = CPU,
     arch: str | None = None,
 ) -> Kernel:
-    """``output`` as a kernel of the pack: as C for the CPU, and for CUDA as
-    the PTX that NVRTC makes of what tinygrad writes.
+    """``output`` as a kernel of the pack: as C for the CPU, and for another
+    device as what its compiler makes of what tinygrad writes: PTX from
+    NVRTC for CUDA, a Metal library from macOS's compiler for Metal.
 
     ``takes`` are the buffers it is computed from, each with what the
     manifest says of it. The function takes them in an order tinygrad
@@ -1393,9 +1483,11 @@ def _kernel(
     source = _renamed(info, source, function)
     image = None
     if device != CPU:
-        image = _cuda_renderer(arch or cuda_arch()).compiler.compile(source)
+        image = _device_renderer(device, _arch(device, arch)).compiler.compile(source)
         if function.encode() not in image:
             raise RuntimeError(f"the compiler's output has no {function}")
+        if device == METAL and not (image.startswith(b"MTLB") and image.endswith(b"ENDT")):
+            raise RuntimeError(f"the compiler's output for {function} is not a Metal library")
     return Kernel(
         operation=operation,
         log_size=log_size,
@@ -2014,18 +2106,22 @@ def render_device_pack(
     power of two; a larger one is the CPU's kernels'. A pack written for
     small columns alone is written quickly, which is what a test wants.
 
-    ``arch`` is the compute capability to compile for, which is this
-    machine's card's when it is not given. The device's compiler is needed:
-    for CUDA that is NVRTC, of the CUDA toolkit."""
+    ``arch`` is what the kernels are compiled for, which is this machine's
+    own when it is not given: for CUDA a card's compute capability, as
+    ``sm_86``, and for Metal the GPU's family, as ``Apple9``. The device's
+    compiler is needed: for CUDA that is NVRTC, of the CUDA toolkit, and for
+    Metal the compiler of macOS. A Metal pack's manifest says besides what
+    version of Metal's shading language its kernels were compiled as:
+    :func:`metal_language_version`."""
     if device not in DEVICE_DIRECTORIES:
         raise ValueError(f"a device's pack is for one of {tuple(DEVICE_DIRECTORIES)}")
-    arch = arch or cuda_arch()
-    on = {"device": device, "arch": arch}
     if max_log_size not in DEVICE_FFT_LOG_SIZES:
         raise ValueError(
             f"a device's kernels are for columns of 2^{DEVICE_FFT_LOG_SIZES[0]} to "
             f"2^{DEVICE_FFT_LOG_SIZES[-1]} values at the most, not 2^{max_log_size}"
         )
+    arch = _arch(device, arch)
+    on = {"device": device, "arch": arch}
     by_name = sorted(set(structures), key=structure_name)
     if min_log_rows is None:
         fewest = DEVICE_MIN_FFT_LOG_SIZE
@@ -2097,10 +2193,13 @@ def render_device_pack(
             f"a device's pack for columns of 2^{max_log_size} values at the most would have no "
             f"kernel: without a fewest number of rows it begins at 2^{DEVICE_MIN_FFT_LOG_SIZE}"
         )
+    # A Metal pack says what version of Metal's language its kernels are.
+    spoken = {"language_version": metal_language_version()} if device == METAL else {}
     images, records, at = [], [], 0
     for kernel in kernels:
-        # A kernel's image ends with a zero byte, as the driver takes it.
-        image = kernel.image.rstrip(b"\0") + b"\0"
+        # A card's image is text, and ends with a zero byte as the driver
+        # takes it. A Metal library is bytes, kept as they are.
+        image = kernel.image if device == METAL else kernel.image.rstrip(b"\0") + b"\0"
         images.append(image)
         records.append(kernel.as_json((at, len(image))))
         at += len(image)
@@ -2108,10 +2207,14 @@ def render_device_pack(
     head = {
         "format": FORMAT,
         "device": device,
-        "language": "PTX",
+        "language": DEVICE_LANGUAGES[device],
+        **spoken,
         "arch": arch,
         "tinygrad": tinygrad_version(),
-        "source": {"file": IMAGE_FILE, "blake2s": hashlib.blake2s(blob).hexdigest()},
+        "source": {
+            "file": DEVICE_IMAGE_FILES[device],
+            "blake2s": hashlib.blake2s(blob).hexdigest(),
+        },
     }
     return blob, _manifest(head, records)
 
@@ -2147,6 +2250,6 @@ def write_pack(
         blob, manifest = beside
         into = directory / DEVICE_DIRECTORIES[device]
         into.mkdir(exist_ok=True)
-        (into / IMAGE_FILE).write_bytes(blob)
+        (into / DEVICE_IMAGE_FILES[device]).write_bytes(blob)
         (into / MANIFEST_FILE).write_text(manifest)
     return directory

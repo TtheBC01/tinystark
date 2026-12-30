@@ -7,7 +7,7 @@ Computes the commitment of the model in a directory again, from its
 published one. Exit status 0: it is that model's. 1: it is not. 2: there is
 no answer, because a file is missing or setup refuses the model.
 
-    python -m tinystark kernels <pack dir> [--device CUDA]
+    python -m tinystark kernels <pack dir> [--device CUDA | --device METAL]
 
 Has tinygrad write the kernels of the prover's tinygrad backend into a kernel
 pack: for the CPU, and with ``--device`` for a card as well, beside the
@@ -47,13 +47,14 @@ def main(arguments: list[str] | None = None) -> int:
     kernels.add_argument(
         "--device",
         default="CPU",
-        help="the device to write kernels for, by tinygrad's name for it: CPU, or CUDA, "
-        "whose pack is written beside the CPU's and needs NVRTC, of the CUDA toolkit",
+        help="the device to write kernels for, by tinygrad's name for it: CPU; CUDA, whose "
+        "pack is written beside the CPU's and needs NVRTC, of the CUDA toolkit; or METAL, "
+        "whose pack is written beside the CPU's on a Mac",
     )
     kernels.add_argument(
         "--arch",
-        help="for CUDA, the compute capability to compile for, as sm_86: this machine's "
-        "card's when it is not given",
+        help="for CUDA, the compute capability to compile for, as sm_86; for METAL, the "
+        "GPU's family, as Apple9: this machine's own when it is not given",
     )
     kernels.add_argument(
         "--min-log-rows",

@@ -32,7 +32,7 @@
 use std::sync::atomic::Ordering;
 
 use super::blake2s::{fetch_lifted, lifted};
-use super::cuda::{self, Address, Buffer, Session};
+use super::card::{self, Address, Buffer, Session};
 use super::resident::{self, CardColumn, Layout, Place, Placed};
 use super::secure::{
     block_log, checked_rows, order_of, Fold, MAX_DEVICE_LOG_ROWS, MIN_SECURE_LOG_ROWS,
@@ -203,17 +203,12 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Ok(card) = cuda::device() {
+        if let Ok(card) = card::device() {
             for buffer in self.0.drain(..).flatten() {
                 card.drop_later(buffer, None);
             }
         }
     }
-}
-
-/// `address`, `words` words further on.
-pub(super) const fn further(address: Address, words: usize) -> Address {
-    address + 4 * words as u64
 }
 
 /// The four coordinates a kernel wrote one after another at `wrote`, a
@@ -226,7 +221,7 @@ pub(super) fn spread(
     block: usize,
 ) -> Result<(), String> {
     for (c, coordinate) in into.into_iter().enumerate() {
-        session.copy(further(coordinate, at), further(wrote, c * block), block)?;
+        session.copy(coordinate.further(at), wrote.further(c * block), block)?;
     }
     Ok(())
 }
@@ -319,7 +314,7 @@ impl KernelPack {
         if self.device.is_none() {
             return Err("the pack has no device to keep a column on".into());
         }
-        let card = cuda::device()?;
+        let card = card::device()?;
         let session = &mut card.session()?;
         resident::make_room(session, 4 * values.len())?;
         let buffer = session.buffer(values.len())?;
@@ -365,7 +360,7 @@ impl KernelPack {
         let kernel = &self.device_weights[&log_block];
         let block = 1usize << log_block;
         let (x, y) = (x.place(Layout::Held), y.place(Layout::Held));
-        let card = cuda::device()?;
+        let card = card::device()?;
         let session = &mut card.session()?;
         let mut held = Held::default();
         resident::make_room(session, 4 * COORDINATES * rows)?;
@@ -379,7 +374,7 @@ impl KernelPack {
             kernel.launch(
                 session,
                 held.at(weights, COORDINATES * at),
-                &[further(x, at), further(y, at), held.at(constants, 0)],
+                &[x.further(at), y.further(at), held.at(constants, 0)],
             )?;
         }
         let kept = CardColumn::keep(session, held.kept(weights), Layout::Held);
@@ -423,7 +418,7 @@ impl KernelPack {
         let mut fetched = vec![0u32; COORDINATES * parts * launches];
         {
             let (values, weights) = (values.place(Layout::Held), weights.place(Layout::Held));
-            let session = &mut cuda::device()?.session()?;
+            let session = &mut card::device()?.session()?;
             let mut held = Held::default();
             let sums = held.take(session, fetched.len())?;
             let values = held.there(session, &values, rows)?;
@@ -433,8 +428,8 @@ impl KernelPack {
                     kernel,
                     &[
                         held.at(sums, COORDINATES * parts * launch),
-                        further(values, block * launch),
-                        further(weights, COORDINATES * block * launch),
+                        values.further(block * launch),
+                        weights.further(COORDINATES * block * launch),
                     ],
                 )?;
             }
@@ -500,7 +495,7 @@ impl KernelPack {
                 at += count;
             }
         }
-        let card = cuda::device()?;
+        let card = card::device()?;
         let mut held = Held::default();
         // What every row's sum starts from, a launch's rows of it; the
         // coefficients; and two places for the sums of every row, written in
@@ -534,7 +529,7 @@ impl KernelPack {
                 .collect();
             let session = &mut card.session()?;
             let mut sent = Held::default();
-            let mut inputs = vec![0; 2 + count];
+            let mut inputs = vec![Address::NONE; 2 + count];
             inputs[1] = held.at(flat, COORDINATES * at);
             let mut there = Vec::with_capacity(count);
             for place in &places {
@@ -547,7 +542,7 @@ impl KernelPack {
                     None => held.at(first, 0),
                 };
                 for (input, column) in inputs[2..].iter_mut().zip(&there) {
-                    *input = further(*column, from);
+                    *input = column.further(from);
                 }
                 kernel.launch(session, held.at(turn[into], COORDINATES * from), &inputs)?;
             }
@@ -589,7 +584,7 @@ impl KernelPack {
         into: Address,
         scratch: &mut (Vec<u32>, Vec<u32>),
     ) -> Result<(), String> {
-        let from = further(source, lifted(at, log_ratio));
+        let from = source.further(lifted(at, log_ratio));
         if let Some(lift) = self.lift_kernel(log_block, log_ratio, 1) {
             return session.launch(lift, &[into, from]);
         }
@@ -635,7 +630,7 @@ impl KernelPack {
         let block = 1usize << log_block;
         let smaller = smaller.map(|column| column.place(Layout::Held));
         let larger = larger.map(|column| column.place(Layout::Held));
-        let card = cuda::device()?;
+        let card = card::device()?;
         let session = &mut card.session()?;
         let mut held = Held::default();
         resident::make_room(session, 4 * COORDINATES * rows)?;
@@ -651,8 +646,8 @@ impl KernelPack {
         );
         let mut lifts = [0; COORDINATES];
         let mut made = [0; COORDINATES];
-        let mut small = [0; COORDINATES];
-        let mut large = [0; COORDINATES];
+        let mut small = [Address::NONE; COORDINATES];
+        let mut large = [Address::NONE; COORDINATES];
         for c in 0..COORDINATES {
             lifts[c] = held.take(session, block)?;
             made[c] = held.take(session, rows)?;
@@ -662,13 +657,20 @@ impl KernelPack {
         let into = made.map(|which| held.at(which, 0));
         let mut scratch = (Vec::new(), Vec::new());
         for at in (0..rows).step_by(block) {
-            let mut inputs = [held.at(carry, 0), held.at(units, 0), 0, 0, 0, 0];
+            let mut inputs = [
+                held.at(carry, 0),
+                held.at(units, 0),
+                Address::NONE,
+                Address::NONE,
+                Address::NONE,
+                Address::NONE,
+            ];
             for c in 0..COORDINATES {
                 // The larger column's block as a kernel reads a sum so far,
                 // and the smaller's lifted to the block's rows.
-                session.copy(held.at(carry, c * block), further(large[c], at), block)?;
+                session.copy(held.at(carry, c * block), large[c].further(at), block)?;
                 if log_ratio == 0 {
-                    inputs[2 + c] = further(small[c], at);
+                    inputs[2 + c] = small[c].further(at);
                 } else {
                     let lift = held.at(lifts[c], 0);
                     self.lift_block(
@@ -729,7 +731,7 @@ impl KernelPack {
         };
         let kernel = &self.quotients[&log_block];
         let block = 1usize << log_block;
-        let card = cuda::device()?;
+        let card = card::device()?;
         let mut held = Held::default();
         // Nothing, for the first term to add to; every term's constants; a
         // block of each coordinate, for a term that is lifted; and two
@@ -766,7 +768,7 @@ impl KernelPack {
             let (x, y) = (x.place(Layout::Held), y.place(Layout::Held));
             let session = &mut card.session()?;
             let mut sent = Held::default();
-            let mut there = [0; COORDINATES];
+            let mut there = [Address::NONE; COORDINATES];
             for (there, place) in there.iter_mut().zip(&numerators) {
                 *there = sent.there(session, place, from)?;
             }
@@ -782,17 +784,17 @@ impl KernelPack {
                 };
                 let mut inputs = [
                     carry,
-                    0,
-                    0,
-                    0,
-                    0,
-                    further(x, at),
-                    further(y, at),
+                    Address::NONE,
+                    Address::NONE,
+                    Address::NONE,
+                    Address::NONE,
+                    x.further(at),
+                    y.further(at),
                     held.at(constants, CONSTANTS_APART * index),
                 ];
                 for c in 0..COORDINATES {
                     inputs[1 + c] = if log_ratio == 0 {
-                        further(there[c], at)
+                        there[c].further(at)
                     } else {
                         let lift = held.at(lifts[c], 0);
                         self.lift_block(
@@ -866,14 +868,14 @@ impl KernelPack {
         let block = 1usize << log_block;
         let per_block = kind.twiddles(block);
         let values = values.map(|column| column.place(Layout::Held));
-        let card = cuda::device()?;
+        let card = card::device()?;
         let session = &mut card.session()?;
         let mut held = Held::default();
         resident::make_room(session, 4 * COORDINATES * rows)?;
         let (twiddles, alpha) = (held.sent(session, twiddles)?, held.sent(session, &alpha)?);
         let wrote = held.take(session, COORDINATES * block)?;
         let mut made = [0; COORDINATES];
-        let mut there = [0; COORDINATES];
+        let mut there = [Address::NONE; COORDINATES];
         for c in 0..COORDINATES {
             made[c] = held.take(session, rows)?;
             there[c] = held.there(session, &values[c], 2 * rows)?;
@@ -881,10 +883,10 @@ impl KernelPack {
         let into = made.map(|which| held.at(which, 0));
         for (index, at) in (0..rows).step_by(block).enumerate() {
             let inputs = [
-                further(there[0], 2 * at),
-                further(there[1], 2 * at),
-                further(there[2], 2 * at),
-                further(there[3], 2 * at),
+                there[0].further(2 * at),
+                there[1].further(2 * at),
+                there[2].further(2 * at),
+                there[3].further(2 * at),
                 held.at(twiddles, per_block * index),
                 held.at(alpha, 0),
             ];

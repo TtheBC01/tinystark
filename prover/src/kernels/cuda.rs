@@ -22,6 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -40,8 +41,61 @@ type Status = c_int;
 type Context = *mut c_void;
 type Module = *mut c_void;
 type Function = *mut c_void;
-/// An address in the card's memory.
-pub(super) type Address = u64;
+/// An address in the card's memory, as the driver gives and takes it.
+type Raw = u64;
+
+/// What tinygrad calls the device this loader is for, which is what a pack's
+/// manifest and [`super::DEVICE_VARIABLE`] name it by.
+pub(super) const NAME: &str = super::CUDA;
+/// The directory of this device's pack, beside the CPU's.
+pub(super) const DIRECTORY: &str = "cuda";
+/// What this device's kernels are in a pack, as its manifest says it.
+pub(super) const LANGUAGE: &str = "PTX";
+
+/// What a pack's kernels were compiled for, as its manifest's `arch` says
+/// it: for a card a compute capability, `sm_86` for 8.6.
+pub(super) struct Arch(u32);
+
+impl Arch {
+    /// What `arch` names. `pack` is where the pack is, for the words of a
+    /// refusal.
+    pub(super) fn of(arch: Option<&str>, pack: &Path) -> Result<Self, String> {
+        arch.and_then(|arch| arch.strip_prefix("sm_"))
+            .and_then(|number| number.parse::<u32>().ok())
+            .map(Self)
+            .ok_or_else(|| {
+                format!(
+                    "{} does not say what card its kernels were compiled for",
+                    pack.display()
+                )
+            })
+    }
+}
+
+/// A place in the device's memory: a word of a [`Buffer`], or of a column
+/// that stays there. What it is made of is the loader's own: on a card it is
+/// the card's number for the place. Nothing outside the loader does
+/// arithmetic on one but through [`Address::further`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Address(Raw);
+
+impl Address {
+    /// No place: what stands where an address is written before it is used.
+    pub(super) const NONE: Self = Self(0);
+
+    /// The place `words` words further on, which must be within the memory
+    /// this one is in, or at its end.
+    pub(super) const fn further(self, words: usize) -> Self {
+        Self(self.0 + 4 * words as u64)
+    }
+
+    /// Whether `words` words from here and as many from `other` have a word
+    /// in common.
+    const fn overlaps(self, other: Self, words: usize) -> bool {
+        let bytes = 4 * words as u64;
+        !(self.0 + bytes <= other.0 || other.0 + bytes <= self.0)
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -109,13 +163,13 @@ driver! {
     module_load_data: "cuModuleLoadData", unsafe extern "C" fn(*mut Module, *const c_void) -> Status;
     module_get_function: "cuModuleGetFunction", unsafe extern "C" fn(*mut Function, Module, *const c_char) -> Status;
     module_unload: "cuModuleUnload", unsafe extern "C" fn(Module) -> Status;
-    mem_alloc: "cuMemAlloc_v2", unsafe extern "C" fn(*mut Address, usize) -> Status;
-    mem_free: "cuMemFree_v2", unsafe extern "C" fn(Address) -> Status;
+    mem_alloc: "cuMemAlloc_v2", unsafe extern "C" fn(*mut Raw, usize) -> Status;
+    mem_free: "cuMemFree_v2", unsafe extern "C" fn(Raw) -> Status;
     mem_get_info: "cuMemGetInfo_v2", unsafe extern "C" fn(*mut usize, *mut usize) -> Status;
-    memcpy_to: "cuMemcpyHtoD_v2", unsafe extern "C" fn(Address, *const c_void, usize) -> Status;
-    memcpy_from: "cuMemcpyDtoH_v2", unsafe extern "C" fn(*mut c_void, Address, usize) -> Status;
-    memcpy_within: "cuMemcpyDtoD_v2", unsafe extern "C" fn(Address, Address, usize) -> Status;
-    memset: "cuMemsetD32_v2", unsafe extern "C" fn(Address, c_uint, usize) -> Status;
+    memcpy_to: "cuMemcpyHtoD_v2", unsafe extern "C" fn(Raw, *const c_void, usize) -> Status;
+    memcpy_from: "cuMemcpyDtoH_v2", unsafe extern "C" fn(*mut c_void, Raw, usize) -> Status;
+    memcpy_within: "cuMemcpyDtoD_v2", unsafe extern "C" fn(Raw, Raw, usize) -> Status;
+    memset: "cuMemsetD32_v2", unsafe extern "C" fn(Raw, c_uint, usize) -> Status;
     launch_kernel: "cuLaunchKernel", Launch;
     get_error_string: "cuGetErrorString", unsafe extern "C" fn(Status, *mut *const c_char) -> Status;
 }
@@ -252,9 +306,21 @@ impl Device {
         &self.name
     }
 
-    /// The card's compute capability: 86 for 8.6.
-    pub(super) const fn capability(&self) -> u32 {
-        self.capability
+    /// Whether this card loads kernels compiled for `arch`: a card loads
+    /// what was compiled for its own compute capability or an older one.
+    /// `pack` is where the pack is, for the words of a refusal.
+    pub(super) fn loads(&self, arch: &Arch, pack: &Path) -> Result<(), String> {
+        if self.capability < arch.0 {
+            return Err(format!(
+                "the kernels in {} were compiled for a card of compute capability {}, and \
+                 this machine's {} is of {}: write the kernels again on this machine",
+                pack.display(),
+                arch.0,
+                self.name,
+                self.capability
+            ));
+        }
+        Ok(())
     }
 
     /// How many kernels have been launched on the card by this process, and
@@ -442,7 +508,7 @@ impl Buffer {
     /// The address of the buffer's word `at`.
     pub(super) fn at(&self, at: usize) -> Address {
         assert!(at <= self.words);
-        self.address + 4 * at as u64
+        self.address.further(at)
     }
 
     /// How many words the buffer is.
@@ -482,7 +548,7 @@ impl Session<'_> {
             self.state.spare_bytes -= bytes;
             return Ok(Buffer { address, words });
         }
-        let mut address: Address = 0;
+        let mut address = Address::NONE;
         let mut status = self.take(&mut address, bytes);
         if status != 0 && self.state.spare_bytes > 0 {
             // The card may be full of what no launch is using.
@@ -521,7 +587,7 @@ impl Session<'_> {
             return OUT_OF_MEMORY;
         }
         // SAFETY: the driver writes an address to the place it is given.
-        unsafe { (self.device.driver.mem_alloc)(address, bytes) }
+        unsafe { (self.device.driver.mem_alloc)(&mut address.0, bytes) }
     }
 
     /// Where the card keeps the `words` values that `make` gives, which are
@@ -571,7 +637,7 @@ impl Session<'_> {
             for address in spare {
                 // SAFETY: the address is of memory this device took and
                 // nothing holds.
-                unsafe { (self.device.driver.mem_free)(address) };
+                unsafe { (self.device.driver.mem_free)(address.0) };
             }
         }
         self.state.spare_bytes = 0;
@@ -622,7 +688,7 @@ impl Session<'_> {
         }
         let start = std::time::Instant::now();
         // SAFETY: the caller's.
-        let status = unsafe { (self.device.driver.memcpy_to)(address, from.cast(), 4 * words) };
+        let status = unsafe { (self.device.driver.memcpy_to)(address.0, from.cast(), 4 * words) };
         self.device
             .sending
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -680,7 +746,7 @@ impl Session<'_> {
         }
         let start = std::time::Instant::now();
         // SAFETY: the caller's.
-        let status = unsafe { (self.device.driver.memcpy_from)(into.cast(), address, 4 * words) };
+        let status = unsafe { (self.device.driver.memcpy_from)(into.cast(), address.0, 4 * words) };
         self.device
             .fetching
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -700,10 +766,9 @@ impl Session<'_> {
         if words == 0 {
             return Ok(());
         }
-        let bytes = 4 * words as u64;
-        assert!(to + bytes <= from || from + bytes <= to);
+        assert!(!to.overlaps(from, words));
         // SAFETY: the caller's: both stretches are this device's.
-        let status = unsafe { (self.device.driver.memcpy_within)(to, from, 4 * words) };
+        let status = unsafe { (self.device.driver.memcpy_within)(to.0, from.0, 4 * words) };
         self.check(status, "copying values on the card")
     }
 
@@ -717,7 +782,7 @@ impl Session<'_> {
             return Ok(());
         }
         // SAFETY: the caller's: the stretch is this device's.
-        let status = unsafe { (self.device.driver.memset)(address, value, words) };
+        let status = unsafe { (self.device.driver.memset)(address.0, value, words) };
         self.check(status, "filling values on the card")
     }
 
@@ -732,7 +797,7 @@ impl Session<'_> {
         assert_eq!(addresses.len(), kernel.sizes.len());
         assert!(addresses[1..].iter().all(|&read| read != addresses[0]));
         let function = self.loaded(kernel)?;
-        let mut arguments: Vec<Address> = addresses.to_vec();
+        let mut arguments: Vec<Raw> = addresses.iter().map(|address| address.0).collect();
         let mut places: Vec<*mut c_void> = arguments
             .iter_mut()
             .map(|argument| std::ptr::from_mut(argument).cast())
@@ -899,5 +964,72 @@ impl Drop for Kernel {
                 (session.device.driver.module_unload)(loaded.module);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Address;
+
+    #[test]
+    fn an_address_further_on_is_four_bytes_a_word() {
+        let start = Address(0x1000);
+        assert_eq!(start.further(0), start);
+        assert_eq!(start.further(1), Address(0x1004));
+        assert_eq!(start.further(3).further(5), start.further(8));
+        assert_eq!(start.further(1 << 30), Address(0x1000 + (1u64 << 32)));
+        assert_eq!(Address::NONE, Address(0));
+    }
+
+    #[test]
+    fn stretches_overlap_when_they_share_a_word() {
+        let start = Address(0x1000);
+        // The same stretch, and one that begins inside the other, either
+        // way round.
+        assert!(start.overlaps(start, 1));
+        assert!(start.overlaps(start.further(7), 8));
+        assert!(start.further(7).overlaps(start, 8));
+        // One that begins where the other ends does not, either way round.
+        assert!(!start.overlaps(start.further(8), 8));
+        assert!(!start.further(8).overlaps(start, 8));
+        // And none of no words does.
+        assert!(!start.overlaps(start, 0));
+    }
+
+    /// A copy on the card is of one stretch to another that shares no word
+    /// with it: the driver does not say what an overlapping one leaves.
+    ///
+    /// Run with a device named, as `tests/kernels_device.rs` says. Without
+    /// one there is no card.
+    #[test]
+    fn a_copy_on_the_card_is_between_stretches_apart() {
+        crate::backend::TinygradBackend::use_test_kernels();
+        let pack = crate::backend::TinygradBackend::kernels().unwrap();
+        if pack.device().is_none() {
+            eprintln!("no device is named: not run");
+            return;
+        }
+        const WORDS: usize = 24;
+        let mut session = super::device().unwrap().session().unwrap();
+        let buffer = session.buffer(WORDS).unwrap();
+        let values: Vec<u32> = (0..WORDS as u32).map(|at| 0x0100_0000 | at).collect();
+        session.send(&buffer, 0, &values).unwrap();
+        // The second eight words over the last eight: apart, and copied.
+        session.copy(buffer.at(16), buffer.at(8), 8).unwrap();
+        let mut got = vec![0u32; WORDS];
+        session.fetch(&buffer, 0, &mut got).unwrap();
+        assert_eq!(got[..16], values[..16]);
+        assert_eq!(got[16..], values[8..16]);
+        // Eight words over eight that begin four on, and the other way
+        // round: refused before the driver is asked.
+        for (to, from) in [(0, 4), (4, 0), (8, 8)] {
+            let copy = std::panic::AssertUnwindSafe(|| {
+                let _ = session.copy(buffer.at(to), buffer.at(from), 8);
+            });
+            assert!(std::panic::catch_unwind(copy).is_err(), "{to} from {from}");
+        }
+        session.fetch(&buffer, 0, &mut got).unwrap();
+        assert_eq!(got[..16], values[..16]);
+        session.release(buffer);
     }
 }

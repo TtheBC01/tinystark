@@ -13,7 +13,7 @@
 //! makes left there. These hold them to the SIMD backend's values and to
 //! its proof of the opening, and count what was fetched.
 //!
-//! **They need a card and a pack for it**, as `tests/kernels_cuda.rs` says.
+//! **They need a card and a pack for it**, as `tests/kernels_device.rs` says.
 //! With no device named each test says so and passes. They are run one at a
 //! time: the device and what is counted of it are the process's.
 

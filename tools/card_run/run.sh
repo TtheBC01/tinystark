@@ -121,7 +121,7 @@ packs() {
 tests() {
   say "the prover's tests of a card, on this card: some minutes to build, two to run"
   (cd "$SRC/prover" && TINYSTARK_DEVICE=CUDA TINYSTARK_DEVICE_PACK=$TEST_PACK/cuda \
-    cargo test --release --locked --features tinygrad-backend --test kernels_cuda --test backend_device \
+    cargo test --release --locked --features tinygrad-backend --test kernels_device --test backend_device \
     && TINYSTARK_DEVICE=CUDA TINYSTARK_DEVICE_PACK=$TEST_PACK/cuda \
     cargo test --release --locked --features tinygrad-backend --lib -- backends kernels::) > "$OUT/log-tests.txt" 2>&1
   local status=$?

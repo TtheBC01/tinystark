@@ -42,9 +42,12 @@
 //!
 //! **A pack for a device** is beside the CPU's, in a directory of the
 //! device's name: for a CUDA card, `cuda`. It holds each of its kernels as
-//! the PTX tinygrad had the card's compiler make, and its manifest says how
-//! each is launched. `kernels/cuda.rs` is the card: memory, copies and
-//! launches. A prover with a device's pack still has the CPU's, and does
+//! what tinygrad had the device's compiler make, which for a card is PTX,
+//! and its manifest says how each is launched. The device is reached
+//! through a loader, which is its memory, its copies and its launches:
+//! `kernels/cuda.rs` is a CUDA card's, and the rest of this module knows it
+//! as `card` and by nothing of CUDA's. A prover with a device's pack still
+//! has the CPU's, and does
 //! with it what the device's pack has no kernel for: columns too small to be
 //! worth a trip to the device, and the sums.
 //!
@@ -69,6 +72,13 @@ mod opening;
 mod resident;
 mod secure;
 mod sum;
+
+// The loader of the device this build has beyond the CPU. Everything else
+// here says `card`, and does not know which loader that is: a device's
+// memory, its copies, its launches and its addresses are the loader's, and
+// so are the name a pack calls the device by, the pack's directory and what
+// its kernels are compiled to. One build has one loader, picked here.
+use cuda as card;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -102,9 +112,15 @@ const MANIFEST_FILE: &str = "kernels.json";
 /// The device every pack is for, and the one other there is so far.
 pub const CPU: &str = "CPU";
 pub const CUDA: &str = "CUDA";
+/// The device this build has a loader for beyond the CPU, by tinygrad's
+/// name for it; the directory of its pack, beside the CPU's; and what its
+/// kernels are in a pack, as the pack's manifest says it.
+pub const DEVICE: &str = card::NAME;
+pub const DEVICE_DIRECTORY: &str = card::DIRECTORY;
+pub const DEVICE_LANGUAGE: &str = card::LANGUAGE;
 /// The environment variable that names the device to compute on, for a
 /// process that was not told another way: `CPU`, which is what it is when
-/// unset, or `CUDA`.
+/// unset, or [`DEVICE`].
 pub const DEVICE_VARIABLE: &str = "TINYSTARK_DEVICE";
 /// The environment variable that names the directory of the device's pack,
 /// where that is not the directory of the device's name inside the CPU's
@@ -645,15 +661,15 @@ pub struct KernelPack {
     /// rows a launch writes, as a power of two; and its lifts, by those
     /// rows and the ratio, as powers of two, and the words of a row.
     device_pairs: BTreeMap<u32, blake2s::CardPairs>,
-    device_lifts: BTreeMap<(u32, u32, usize), cuda::Kernel>,
+    device_lifts: BTreeMap<(u32, u32, usize), card::Kernel>,
     /// A device's kernels for a point's weights and for the sum of a column
     /// times them, in parts, by the rows of a launch, as a power of two.
     device_weights: BTreeMap<u32, secure::Ordered>,
-    device_parts: BTreeMap<u32, cuda::Kernel>,
+    device_parts: BTreeMap<u32, card::Kernel>,
     /// A device's kernels for a column's values at a neighbouring row, by
     /// the rows, as a power of two, and the places on; and its kernel that
     /// reads a few values each from its own place.
-    device_neighbours: BTreeMap<(u32, i32), cuda::Kernel>,
+    device_neighbours: BTreeMap<(u32, i32), card::Kernel>,
     device_pick: Option<secure::Ordered>,
     /// How many tables have had their constraints evaluated on a device
     /// from columns where they are, and how many their lookup columns made
@@ -662,8 +678,8 @@ pub struct KernelPack {
     /// How many bytes of hashes were fetched from a device once they were
     /// made, and the nanoseconds the copies took.
     hashes_fetched: [AtomicU64; 2],
-    device_layers: BTreeMap<(Direction, u32, u32), cuda::Kernel>,
-    device_scales: BTreeMap<u32, cuda::Kernel>,
+    device_layers: BTreeMap<(Direction, u32, u32), card::Kernel>,
+    device_scales: BTreeMap<u32, card::Kernel>,
     device_constraints: BTreeMap<String, constraints::ConstraintKernel>,
     /// The device whose pack was attached, by its name, and what it is.
     device: Option<(String, String)>,
@@ -845,15 +861,17 @@ impl KernelPack {
 
     /// The pack in `pack_dir` for the CPU, and with it the pack for
     /// `device` that is beside it: [`CPU`], which is [`KernelPack::open`],
-    /// or [`CUDA`], whose pack is in `pack_dir/cuda`.
+    /// or [`DEVICE`], whose pack is in [`DEVICE_DIRECTORY`] inside
+    /// `pack_dir`.
     pub fn open_on(pack_dir: &Path, build_dir: &Path, device: &str) -> Result<Self, String> {
         let mut pack = Self::open(pack_dir, build_dir)?;
         match device {
             CPU => {}
-            CUDA => pack.attach_device(&pack_dir.join("cuda"))?,
+            name if name == card::NAME => pack.attach_device(&pack_dir.join(card::DIRECTORY))?,
             other => {
                 return Err(format!(
-                    "unknown device {other:?}: the devices are {CPU:?} and {CUDA:?}"
+                    "unknown device {other:?}: the devices are {CPU:?} and {:?}",
+                    card::NAME
                 ))
             }
         }
@@ -907,13 +925,15 @@ impl KernelPack {
             manifest, source, ..
         } = Read::of(device_dir, true)?;
         let manifest = &manifest;
-        if manifest.device != CUDA || manifest.language != "PTX" {
+        if manifest.device != card::NAME || manifest.language != card::LANGUAGE {
             return Err(format!(
-                "the kernels in {} are {} for the device {}; the devices this prover has beyond \
-                 the CPU are CUDA cards, whose kernels are PTX",
+                "the kernels in {} are {} for the device {}; the device this prover has beyond \
+                 the CPU is {}, whose kernels are {}",
                 device_dir.display(),
                 manifest.language,
-                manifest.device
+                manifest.device,
+                card::NAME,
+                card::LANGUAGE
             ));
         }
         if manifest.tinygrad != self.tinygrad {
@@ -925,28 +945,10 @@ impl KernelPack {
                 self.tinygrad
             ));
         }
-        let needs = manifest
-            .arch
-            .as_deref()
-            .and_then(|arch| arch.strip_prefix("sm_"))
-            .and_then(|number| number.parse::<u32>().ok())
-            .ok_or_else(|| {
-                format!(
-                    "{} does not say what card its kernels were compiled for",
-                    device_dir.display()
-                )
-            })?;
+        let arch = card::Arch::of(manifest.arch.as_deref(), device_dir)?;
         let wanted = wanted_of(&manifest.kernels)?;
-        let card = cuda::device()?;
-        if card.capability() < needs {
-            return Err(format!(
-                "the kernels in {} were compiled for a card of compute capability {needs}, and \
-                 this machine's {} is of {}: write the kernels again on this machine",
-                device_dir.display(),
-                card.name(),
-                card.capability()
-            ));
-        }
+        let card = card::device()?;
+        card.loads(&arch, device_dir)?;
         let images = Arc::new(source);
         for (what, record) in wanted {
             let name = &record.function;
@@ -958,7 +960,7 @@ impl KernelPack {
                 ));
             };
             let sizes = record.arguments.iter().map(|argument| argument.size);
-            let kernel = cuda::Kernel::new(name, &images, image, global, local, sizes.collect())?;
+            let kernel = card::Kernel::new(name, &images, image, global, local, sizes.collect())?;
             match what {
                 Wanted::Compress(log_rows, order) => {
                     self.device_compress
@@ -1054,7 +1056,7 @@ impl KernelPack {
     /// many bytes it has sent to the device and fetched from it. Nothing
     /// before a device's pack was attached.
     pub fn device_traffic(&self) -> (u64, u64, u64) {
-        match (&self.device, cuda::device()) {
+        match (&self.device, card::device()) {
             (Some(_), Ok(card)) => card.counts(),
             _ => (0, 0, 0),
         }
@@ -1064,7 +1066,7 @@ impl KernelPack {
     /// copies from it, in seconds. A copy from the device waits for the
     /// kernels launched before it, so their running is in the second.
     pub fn device_seconds(&self) -> (f64, f64) {
-        match (&self.device, cuda::device()) {
+        match (&self.device, card::device()) {
             (Some(_), Ok(card)) => card.seconds(),
             _ => (0.0, 0.0),
         }
@@ -1118,7 +1120,7 @@ impl KernelPack {
             return Ok(());
         }
         self.device_work.fetch_add(work as u64, Ordering::Relaxed);
-        cuda::device()?.failure()
+        card::device()?.failure()
     }
 
     /// The tinygrad version that wrote the pack, as its manifest says.

@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 use stwo::core::vcs::blake2_hash::Blake2sHash;
 use stwo::prover::backend::simd::blake2s::IV;
 
-use super::cuda;
+use super::card;
 use super::resident::{CardWords, Layout, Place, Placed};
 use super::secure::MAX_DEVICE_LOG_ROWS;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
@@ -105,7 +105,7 @@ pub(super) struct Compress {
 /// The compression of a pack for a card, which takes its inputs in the same
 /// way.
 pub(super) struct CardCompress {
-    pub kernel: cuda::Kernel,
+    pub kernel: card::Kernel,
     pub order: [u8; INPUTS],
 }
 
@@ -119,7 +119,7 @@ const PAIR_PARAMETERS: u8 = 2;
 /// A card's hashing of a layer of a tree from the one below, where that
 /// lies: the compression, reading each row's sixteen words together.
 pub(super) struct CardPairs {
-    pub kernel: cuda::Kernel,
+    pub kernel: card::Kernel,
     /// Which input each of the function's three is, in its own order.
     pub order: [u8; PAIR_INPUTS],
 }
@@ -266,7 +266,7 @@ enum Source<'a> {
     /// In the prover's memory.
     Host(&'a [u32]),
     /// On a card: where, and how many values.
-    Card(cuda::Address, usize),
+    Card(card::Address, usize),
 }
 
 impl Source<'_> {
@@ -306,7 +306,7 @@ enum Start<'a> {
     States(&'a [u32], u32),
     /// The same for states that are on a card: where, how many of them,
     /// and the ratio.
-    CardStates(cuda::Address, usize, u32),
+    CardStates(card::Address, usize, u32),
 }
 
 /// The states a run of compressions left, where it left them: a run that a
@@ -315,7 +315,7 @@ enum States {
     /// In the prover's memory, a state to a hash: the last run's are the
     /// tree's hashes as they are, with nothing copied.
     Host(Vec<Blake2sHash>),
-    Card(cuda::Buffer),
+    Card(card::Buffer),
 }
 
 /// Hashes as the words a compression reads and writes: eight to a hash.
@@ -340,7 +340,7 @@ enum Word {
     Host(*const u32),
     /// On a card: a column there, from its first value, whose rows are
     /// lifted by this ratio.
-    Card(cuda::Address, u32),
+    Card(card::Address, u32),
 }
 
 /// Where a compression reads each of a message's sixteen words for the
@@ -404,8 +404,8 @@ fn gather(
 /// words each, lifted by `2^log_ratio`, into `into`: the few rows they are
 /// lifted from are fetched, and lifted here. `fetched` is working space.
 pub(super) fn fetch_lifted(
-    session: &cuda::Session<'_>,
-    address: cuda::Address,
+    session: &card::Session<'_>,
+    address: card::Address,
     width: usize,
     at: usize,
     log_ratio: u32,
@@ -415,7 +415,7 @@ pub(super) fn fetch_lifted(
     let block = into.len() / width;
     let first = lifted(at, log_ratio);
     let rows = lifted(at + block - 1, log_ratio) - first + 1;
-    let from = address + (4 * width * first) as u64;
+    let from = address.further(width * first);
     if log_ratio == 0 {
         // SAFETY: a slice borrowed uniquely is good for writing all of
         // itself; the caller's column has these rows.
@@ -511,7 +511,7 @@ impl KernelPack {
         log_rows: u32,
         log_ratio: u32,
         width: usize,
-    ) -> Option<&cuda::Kernel> {
+    ) -> Option<&card::Kernel> {
         let known = log_ratio.min(log_rows.checked_sub(1)?);
         self.device_lifts.get(&(log_rows, known, width))
     }
@@ -550,7 +550,7 @@ impl KernelPack {
             }
             return Ok(States::Host(states));
         }
-        let card = cuda::device()?;
+        let card = card::device()?;
         let states = card.session()?.buffer(STATE_WORDS * rows)?;
         let done = self
             .card_rows(rows, start, steps, states.at(0), threads)
@@ -646,7 +646,7 @@ impl KernelPack {
                         spare[0].as_ptr()
                     }
                     Start::CardStates(address, _, log_ratio) => {
-                        let session = cuda::device()?.session()?;
+                        let session = card::device()?.session()?;
                         fetch_lifted(
                             &session,
                             *address,
@@ -677,7 +677,7 @@ impl KernelPack {
                             Word::Host(source) => inputs[1 + word] = source,
                             Word::Card(address, log_ratio) => {
                                 let into = &mut words[word * cap..][..block];
-                                let session = cuda::device()?.session()?;
+                                let session = card::device()?.session()?;
                                 fetch_lifted(&session, address, 1, at, log_ratio, into, fetched)?;
                                 inputs[1 + word] = into.as_ptr();
                             }
@@ -747,7 +747,7 @@ impl KernelPack {
         rows: usize,
         start: &Start,
         steps: &[Step],
-        out: cuda::Address,
+        out: card::Address,
         threads: usize,
     ) -> Result<(), String> {
         let (largest, _) = self
@@ -820,23 +820,23 @@ impl KernelPack {
         cap: usize,
         start: &Start,
         steps: &[Step],
-        out: cuda::Address,
+        out: card::Address,
         scratch: &mut Scratch,
     ) -> Result<(), String> {
-        let card = cuda::device()?;
+        let card = card::device()?;
         let block = 1usize << log_rows;
         // What is taken of the card for the block, each when it is first
         // needed: two blocks of states written in turn, a block of each of
         // the sixteen words, and the two parameters.
         const MESSAGE: usize = 2;
         const GIVEN: usize = MESSAGE + BLOCK_WORDS;
-        let mut held: [Option<cuda::Buffer>; GIVEN + 1] = std::array::from_fn(|_| None);
+        let mut held: [Option<card::Buffer>; GIVEN + 1] = std::array::from_fn(|_| None);
         fn taken(
-            held: &mut [Option<cuda::Buffer>],
-            session: &mut cuda::Session<'_>,
+            held: &mut [Option<card::Buffer>],
+            session: &mut card::Session<'_>,
             which: usize,
             words: usize,
-        ) -> Result<cuda::Address, String> {
+        ) -> Result<card::Address, String> {
             if held[which].is_none() {
                 held[which] = Some(session.buffer(words)?);
             }
@@ -845,7 +845,7 @@ impl KernelPack {
         let done = (|| -> Result<(), String> {
             // Where the states are, and which of the two blocks that is:
             // neither, before the first step of a new hash.
-            let (mut state, mut which): (cuda::Address, Option<usize>) = match start {
+            let (mut state, mut which): (card::Address, Option<usize>) = match start {
                 Start::Initial => {
                     let mut session = card.session()?;
                     let initial = session.constant(
@@ -870,13 +870,13 @@ impl KernelPack {
                 }
                 Start::CardStates(address, _, log_ratio) => {
                     let mut session = card.session()?;
-                    let first = (4 * STATE_WORDS * lifted(at, *log_ratio)) as u64;
+                    let first = STATE_WORDS * lifted(at, *log_ratio);
                     if *log_ratio == 0 {
-                        (*address + first, None)
+                        (address.further(first), None)
                     } else {
                         let into = taken(&mut held, &mut session, 0, STATE_WORDS * block)?;
                         match self.lift_kernel(log_rows, *log_ratio, STATE_WORDS) {
-                            Some(lift) => session.launch(lift, &[into, *address + first])?,
+                            Some(lift) => session.launch(lift, &[into, address.further(first)])?,
                             None => {
                                 scratch.states.resize(STATE_WORDS * block, 0);
                                 fetch_lifted(
@@ -931,13 +931,13 @@ impl KernelPack {
                             unsafe { session.send_to(into, source, block)? };
                             into
                         }
-                        Word::Card(address, 0) => address + 4 * at as u64,
+                        Word::Card(address, 0) => address.further(at),
                         Word::Card(address, log_ratio) => {
                             let into = taken(&mut held, &mut session, MESSAGE + word, block)?;
                             match self.lift_kernel(log_rows, log_ratio, 1) {
                                 Some(lift) => {
-                                    let first = 4 * lifted(at, log_ratio) as u64;
-                                    session.launch(lift, &[into, address + first])?;
+                                    let first = lifted(at, log_ratio);
+                                    session.launch(lift, &[into, address.further(first)])?;
                                 }
                                 None => {
                                     let here = &mut words[word * cap..][..block];
@@ -958,7 +958,7 @@ impl KernelPack {
                 // SAFETY: two words, to a buffer of two.
                 unsafe { session.send_to(parameters, given.as_ptr(), 2)? };
                 let (target, written) = if index + 1 == steps.len() {
-                    (out + (4 * STATE_WORDS * at) as u64, None)
+                    (out.further(STATE_WORDS * at), None)
                 } else {
                     let other = which.map_or(0, |which| 1 - which);
                     let target = taken(&mut held, &mut session, other, STATE_WORDS * block)?;
@@ -1008,7 +1008,7 @@ impl KernelPack {
                 // `8 * rows` words with no padding, aligned for a word:
                 // see `words_of`.
                 unsafe { super::fft::touch_unwritten(into, STATE_WORDS * rows, threads) };
-                let mut session = cuda::device()?.session()?;
+                let mut session = card::device()?.session()?;
                 // The copy alone is timed: what the kernels take to run is
                 // waited for first.
                 let fetched = session.wait().and_then(|()| {
@@ -1192,7 +1192,7 @@ impl KernelPack {
             };
             let next = self.run(1 << log_rows, &start, &steps, threads);
             if let Some(States::Card(before)) = states.take() {
-                cuda::device()?.session()?.release(before);
+                card::device()?.session()?.release(before);
             }
             states = Some(next?);
             states_log = log_rows;
@@ -1218,7 +1218,7 @@ impl KernelPack {
                     self.hashes_of(States::Card(states), 1 << states_log, false, threads)?
                 }
                 Err(why) => {
-                    cuda::device()?.session()?.release(states);
+                    card::device()?.session()?.release(states);
                     return Err(why);
                 }
             },
@@ -1253,10 +1253,10 @@ impl KernelPack {
     /// is given are given back once they are lifted, and not otherwise.
     fn lift_states(
         &self,
-        states: &cuda::Buffer,
+        states: &card::Buffer,
         leaves: usize,
         log_ratio: u32,
-    ) -> Result<Option<cuda::Buffer>, String> {
+    ) -> Result<Option<card::Buffer>, String> {
         let kernel_for = |left: usize| {
             self.device_lifts
                 .range(..=(left.ilog2(), u32::MAX, usize::MAX))
@@ -1278,7 +1278,7 @@ impl KernelPack {
             launches.push((at, lift));
             at += 1 << log_rows;
         }
-        let mut session = cuda::device()?.session()?;
+        let mut session = card::device()?.session()?;
         let lifted_to = session.buffer(STATE_WORDS * leaves)?;
         let done = launches.into_iter().try_for_each(|(at, lift)| {
             let from = states.at(STATE_WORDS * lifted(at, log_ratio));
@@ -1346,11 +1346,11 @@ impl KernelPack {
         below: &[u32],
         on_card: Option<&CardWords>,
         rows: usize,
-    ) -> Result<cuda::Buffer, String> {
+    ) -> Result<card::Buffer, String> {
         self.compressions[1].fetch_add(rows as u64, Ordering::Relaxed);
-        let card = cuda::device()?;
+        let card = card::device()?;
         let mut session = card.session()?;
-        let mut held: Vec<cuda::Buffer> = Vec::with_capacity(2);
+        let mut held: Vec<card::Buffer> = Vec::with_capacity(2);
         let done = (|| -> Result<(), String> {
             held.push(session.buffer(STATE_WORDS * rows)?);
             let read = match on_card {
@@ -1387,7 +1387,7 @@ impl KernelPack {
                 let mut addresses = vec![held[0].at(STATE_WORDS * at)];
                 addresses.extend(pairs.order.iter().map(|&input| match input {
                     PAIR_STATE => initial,
-                    PAIR_MESSAGE => read + (4 * BLOCK_WORDS * at) as u64,
+                    PAIR_MESSAGE => read.further(BLOCK_WORDS * at),
                     _ => parameters,
                 }));
                 session.launch(&pairs.kernel, &addresses)?;
@@ -1421,7 +1421,7 @@ mod tests {
     /// done here: a row of the larger column is the row [`lifted`] names of
     /// the smaller, word for word.
     ///
-    /// Run with a device named, as `tests/kernels_cuda.rs` says. Without
+    /// Run with a device named, as `tests/kernels_device.rs` says. Without
     /// one there is no lift to run.
     #[test]
     fn a_devices_lifts_are_the_proof_librarys_lifting() {
@@ -1438,7 +1438,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (seed >> 32) as u32
         };
-        let card = cuda::device().unwrap();
+        let card = card::device().unwrap();
         for (&(log_rows, log_ratio, width), lift) in &pack.device_lifts {
             let rows = 1usize << log_rows;
             let values: Vec<u32> = (0..width << (log_rows - log_ratio))

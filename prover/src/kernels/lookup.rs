@@ -28,8 +28,8 @@ use std::sync::atomic::Ordering;
 
 use stwo::core::utils::{bit_reverse_index, coset_index_to_circle_domain_index};
 
-use super::cuda;
-use super::opening::{further, spread, Held};
+use super::card;
+use super::opening::{spread, Held};
 use super::resident::{self, CardColumn, Layout};
 use super::secure::{copy_out, in_runs_of, order_of, MAX_DEVICE_LOG_ROWS, MIN_SECURE_LOG_ROWS};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
@@ -438,7 +438,7 @@ impl KernelPack {
             ));
         };
         let block = 1usize << log_block;
-        let card = cuda::device()?;
+        let card = card::device()?;
         let session = &mut card.session()?;
         let mut held = Held::default();
         resident::make_room(session, 4 * COORDINATES * rows * columns.len())?;
@@ -485,7 +485,7 @@ impl KernelPack {
                         for (c, coordinate) in previous.into_iter().enumerate() {
                             session.copy(
                                 held.at(before, c * block),
-                                further(coordinate, first),
+                                coordinate.further(first),
                                 block,
                             )?;
                         }
@@ -500,7 +500,7 @@ impl KernelPack {
                         let into = held.at(values, place * block);
                         match entry.values.get(slot) {
                             Some(LookupValue::Column(of)) => {
-                                session.copy(into, further(at(of), first), block)?
+                                session.copy(into, at(of).further(first), block)?
                             }
                             Some(LookupValue::Constant(value)) => {
                                 session.fill(into, *value, block)?
@@ -513,7 +513,7 @@ impl KernelPack {
                     match entry.multiplicity {
                         Multiplicity::One => session.fill(into, 1, block)?,
                         Multiplicity::Column(of) | Multiplicity::Negated(of) => {
-                            session.copy(into, further(at(of), first), block)?
+                            session.copy(into, at(of).further(first), block)?
                         }
                     }
                     place += 1;

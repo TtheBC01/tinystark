@@ -228,7 +228,8 @@ two seconds each, and then the compiler: a minute or two is a guess, once for a 
 | --- | --- | --- | --- |
 | The CPU | C | compiled once at setup, opened as a library | Now. It needs no accelerator, so every kernel is tested here and in continuous integration, on standard runners |
 | CUDA | PTX | the NVIDIA driver, three calls | [Built at step 8](#step-8-built-a-loader-for-a-cuda-card), on this machine's card |
-| Metal, WebGPU, OpenCL, AMD | each its own | each its own | After, one at a time |
+| Metal | Metal's shading language, compiled | Apple's Metal framework | [Planned](METAL_LOADER.md): approved on 2026-12-29. Its first step is done: tinygrad's kernels compile and compute on a Mac's GPU from tinygrad's own runtime. A Metal pack is written on a Mac with `--device METAL`. No loader is built, so the prover does not run on it |
+| WebGPU, OpenCL, AMD | each its own | each its own | After, one at a time |
 
 "Any accelerator tinygrad supports" is the direction; each one is work and is claimed when it
 passes.
@@ -1531,7 +1532,8 @@ where no device is named. They are run with `TINYSTARK_DEVICE=CUDA` and a pack f
 
 - **Rust, the existing tests**: the tests that hold the kernels and the backend to the proof
   library open the pack the environment names, so with a card named they hold the card's.
-- **Rust, new** (`tests/kernels_cuda.rs`): the card's kernels against the CPU's at large sizes;
+- **Rust, new** (`tests/kernels_device.rs`, which was `kernels_cuda.rs` until [the Metal
+  plan's step 2](METAL_LOADER.md)): the card's kernels against the CPU's at large sizes;
   a table's constraints, on the card or on the CPU as a whole; what is counted; and 25 packs for
   a card that are refused, for the card they were compiled for, the tinygrad that wrote them,
   an image that is not where the manifest says, a launch no card does, and a sum. Nine more
@@ -1550,14 +1552,15 @@ where no device is named. They are run with `TINYSTARK_DEVICE=CUDA` and a pack f
   card a sum is two kernels, as the reading found.
 - **One launch for many small columns**, and two layers in a launch, which the reading named.
 - **Pinned memory.** The reading measured copies a third faster from it.
-- **Any other device.** Metal, WebGPU, OpenCL and AMD are each their own loader.
+- **Any other device.** Metal, WebGPU, OpenCL and AMD are each their own loader. Metal's has
+  [a plan](METAL_LOADER.md), approved on 2026-12-29.
 - **A card's failure in the middle of a proof** is reported and stops the proof. Nothing here
   made a card fail to see it.
 - **One card was run**: an RTX 3080, driver 580.196.07, NVRTC 12.4. A pack is compiled for the
   card of the machine that writes it, and is refused on an older one.
 
 **On a rented machine.** Set the model up there with `device="CUDA"`, so that the pack is
-compiled for its card. `cargo test --release --features tinygrad-backend --test kernels_cuda --
+compiled for its card. `cargo test --release --features tinygrad-backend --test kernels_device --
 --ignored --nocapture`, with a card named, prints the table above for that machine.
 
 ## A reading on this machine's card

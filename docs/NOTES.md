@@ -3173,6 +3173,172 @@ was prepared and tried here.
 - **Each process loads a card's kernels anew**: a first proof that is not measured warms the
   files it reads and nothing of the card.
 
+## A loader for Metal, the draft
+
+Drafted on 2026-12-29 at the owner's word, as [METAL_LOADER.md](METAL_LOADER.md). Nothing is
+built. What was done to write it, and what it turned up:
+
+- **Read, at the pin**: `tinygrad/runtime/ops_metal.py`, the `MetalRenderer` in
+  `renderer/cstyle.py`, and `runtime/support/objc.py`. tinygrad compiles through a service of
+  macOS's `MTLCompiler` framework that its own source calls undocumented, loads with Metal's
+  public calls, and calls Objective-C by hand through `objc_msgSend`.
+- **`MetalRenderer` cannot be made off a Mac as it is**: making one loads macOS's compiler.
+  The probe made a subclass that skips that, in a script outside the repository, and gave
+  the pack's code that in place of the CUDA renderer. tinygrad was not modified.
+- **The probe**: a device's default pack for columns of up to 2^16 values with SmolLM2's 110
+  constraints, 188 kernels, rendered in 84 seconds. All rendered. At most 19 buffers a
+  kernel, 128 threads a group, 469 kB of source. The field's products are declared
+  `unsigned long`. Nothing was compiled: this machine has no compiler for Metal.
+- **Memory**: the timing harness's peak for each of SmolLM2's ten segments with no device,
+  on the SIMD backend and on the CPU's kernels: 26.8, 15.1, 15.8, 15.3, 14.7, 14.8, 15.4,
+  14.7, 10.2 and 22.7 GB on the SIMD backend, and within 1.1 GB of that on the CPU's kernels.
+  All twenty proofs were the ones on disk. A process's peak was not measured before: step 1
+  of the columns' plan tallied what the backend allocates, for three segments.
+- **Looked up, and not settled by it**: Apple's forum has 64-bit integers in buffers from
+  language version 2.3 on GPU family Apple3 and later; an archived copy of Apple's tables has
+  31 buffers to a function and 1024 threads to a group on a Mac; Apple publishes no figure
+  for how long a command buffer may run. Each is for step 1 to see on the machine.
+- **A test to change at step 2**: `kernels_cuda.rs` uses `METAL` as its example of a device
+  the prover refuses.
+- **The model, changed the same day on the owner's word**: DeiT-Tiny in place of SmolLM2.
+  Its figures in the plan are the records of milestones 21 and 23, `m21.jsonl` and
+  `m23.jsonl`, which are the SIMD backend's from before the tinygrad backend existed.
+  `tinygrad_backend.jsonl` has no row for it and neither backend plan names it: it has not
+  been proved on the backend. Nothing was run to rewrite the plan.
+
+## A loader for Metal, step 1, the half done here
+
+Measured on 2026-12-29, after the plan was approved. No code changed.
+
+- **Where it is**: `~/.cache/tinystark/deit`. `make.py` sets DeiT-Tiny up for the tinygrad
+  backend with a card's kernels and runs one image from the seed 20261229; `prove.sh` proves
+  it four ways in turn with the timing harness of `~/.cache/tinystark/profile`. `model/`,
+  `run0/`, `structures.json` and `out/` are what they wrote.
+- **The prover in `prover/target/release` was the one without the backend**, and was built
+  again with `--features tinygrad-backend` for `symbols` and for `st.setup`.
+- **The records' figures for DeiT-Tiny are not today's.** Milestone 21 has 530 million cells
+  and 7.9 to 8.2 seconds; today it is 579 million cells in 2,239 columns and 8.4 seconds.
+  The plan's table has today's.
+- **The first proof of the script reads "DIFFERENT"** in `prove.log`: it is the unmeasured
+  run that has the C compiler build the pack's library, made before there was a SIMD proof
+  to compare it with. The twelve measured ones are compared and agree.
+- **The probe for Metal** took DeiT-Tiny's structures from `tinystark-prover symbols` and
+  rendered a device's pack up to 2^21: 399 of 399.
+
+## A loader for Metal, step 1, the half done on the Mac
+
+Measured on 2026-12-30 on the owner's iMac, over SSH. No code changed. The figures are in
+`docs/METAL_LOADER.md`; these are the things that were not obvious.
+
+- **Where it is.** On the Mac, `~/code/tinystark-work`: `repo/` is the tracked
+  files at `3502e3a`, copied with `tar` and not a clone; `env.sh` sets what every command
+  there needs; `logs/`, `out/` and `deit/` are what was written. Here,
+  `~/.cache/tinystark/metal`: `check.py`, `limits.py`, and `out/mac/` with the Mac's results.
+- **The Mac's developer tools.** Its Xcode is 16.2 and its macOS 26.6.2, and `cc`, `git`,
+  `python3` and `xcrun` abort through that Xcode. They work with
+  `DEVELOPER_DIR=/Library/Developer/CommandLineTools` in the environment. The first probes,
+  made without it, will have raised macOS's offer to install the command line tools.
+- **The Mac sleeps after a minute idle.** Long runs there are wrapped in `caffeinate -i`.
+- **`check.py` replaces three names in its own process** and changes no file: the renderer a
+  device's kernel is written with (tinygrad's own Metal renderer, which is the device's);
+  `kernels._kernel`, so that each device kernel is written a second time as C; and
+  `Tensor.linear_with_vars`, because a tensor gives its kernel once and tinygrad counts it
+  as scheduled after that.
+- **The second writing is the same computation, not the CPU pack's kernel.** A device's
+  pack has sizes and operations the CPU's has not (`neighbour`, `pick`, columns of 2^16 and
+  more). So the reference is tinygrad's C of the very kernel the device runs. It is not
+  Stwo, and the document says so.
+- **tinygrad's `MetalProgram` at the pin takes compiled bytes alone.** It loads a library
+  with `newLibraryWithData:error:` and has no path from source through Metal's public
+  compiler. The plan's fallback for decision 3 would be the loader's own code.
+- **A launch through tinygrad's runtime costs 0.2 to 0.5 milliseconds** beyond the GPU's
+  time: a command buffer each, committed and waited for. That is most of a small kernel's
+  time and is why the FFT's layers look worse on the GPU than they are inside it.
+- **The comparison with every core** calls the same C kernel on every thread at once, each
+  on values of its own, enough times that starting the threads is not what is timed. That
+  is not how the prover runs the CPU's kernels, which are for pieces that fit a cache: it is
+  a first figure and no more. For kernels that only move memory it measures the memory.
+- **The same script on the 3080 was first started for all 894 kernels and stopped**: it held
+  every thread of this machine for longer than was said to the owner. It was run again for
+  the 94 kernels of 2^20 rows alone, eight minutes. The constraints were not timed on the
+  3080.
+- **The light Python tests were run with `DEV=CPU`**, as continuous integration runs them.
+  On a Mac tinygrad's default device is Metal, and the tests were not run that way.
+- **The proofs' seconds drifted upward over the rounds on the Mac** (10.0, 10.9, 11.2 on the
+  SIMD backend). Not looked into. The Claude app was running on the machine.
+- **Memory on macOS is given two ways** by `/usr/bin/time -l`: the most resident, and the
+  peak footprint, which is the larger here and is what macOS holds against a process. The
+  Linux figures are the most resident.
+
+## A loader for Metal, step 2, the seam
+
+Built on 2026-12-30. The figures are in `docs/METAL_LOADER.md`.
+
+- **The plan said three functions add to an address. There were nine places.** `Buffer::at`
+  and `opening::further` were two; the others were written out by hand in the hashing
+  driver (six) and the FFT's (one). Making the address a type found them all: the build
+  fails at each.
+- **Zero stood for "no address yet"** in eight places that fill an array before its
+  addresses are known. They are `Address::NONE` now. A type that cannot be built from a
+  number outside the loader is what makes the next loader's address possible.
+- **`opening::further` is gone**: it is the address's method.
+- **The order of a pack's refusals is kept.** What a pack was compiled for is read before
+  the device is opened, as before, so a pack that does not say is refused on a machine with
+  no card too. That is why the loader has two functions for it and not one.
+- **The driver's functions are declared with the number**, not the type, so that the type
+  can change without the declarations meaning something else.
+- **A test that pins `cuda` and `PTX`** was added to the test of how a device is named: the
+  other tests take both from the crate, and would follow a wrong value.
+- **The copy's check for an overlap had no test**, and removing it passed. It is older than
+  this step. The test is in `cuda.rs`, because it needs the session and an overlap is a
+  panic: it catches the unwind and goes on with the session it holds.
+- **The whole matrix was run before the two tests were added.** After them: lint, the
+  device's tests and every test through the card with room, 598.
+- **SmolLM2's segment 009 was two seconds quicker on the build of after**, both times of
+  two. Not the step's: this segment moves by seconds between runs.
+- **Where things are**: `~/.cache/tinystark/metal/step2-matrix.sh` and `step2/` (the matrix
+  and its logs), `~/.cache/tinystark/deit/ab-step2.sh` and `ab2/` (the timing),
+  `~/.cache/tinystark/mut13/mutate_metal2.py` (the alterations), and
+  `~/.cache/tinystark/profile/target/release/profile-before-metal2` (the harness of before).
+
+## A loader for Metal, step 3, the Metal pack
+
+Built on 2026-12-30. The figures are in `docs/METAL_LOADER.md`.
+
+- **The plan's Python side listed `st.setup` and `Prover` with `METAL`, and they were left
+  out.** `st.setup` writes the kernels and then runs the prover with the device named, and
+  the prover refuses a device it has no loader for. So the name would have been taken and
+  then failed, after a pack was written. They join at step 4, and a test in
+  `tests/test_devices.py` says they are not there yet.
+- **Off a Mac, tinygrad's Metal renderer cannot be made**: it loads macOS's compiler when it
+  is made, and the import fails with `AttributeError` for a symbol of the Objective-C
+  runtime. That is the refusal's cause, and it is what the test that runs everywhere steps
+  round: it makes the renderer without the compiler, which is the renderer's own setting-up
+  less one line, in the test and not in the package.
+- **A kernel written once is kept** by what it was asked as, so a test that writes kernels
+  with no compiler asks for a GPU family no GPU has, `Apple0`, and clears what was kept
+  before and after. Without that a Mac's test could be handed source for a library.
+- **The language version is not tinygrad's to give.** `MetalCompiler.compile` works it out
+  from macOS's version each time and passes it to the compiler. The package's copy of the
+  rule has a test that reads tinygrad's file as text for the rule's own line: if tinygrad
+  changes it, the test fails and says to follow.
+- **A card's image is stripped of zero bytes at its end and given one.** A Metal library
+  must not be: it is bytes. One line chooses.
+- **Refusals in order**: a size no pack has, before the machine is asked what GPU it has.
+  The first version asked the GPU first, and off a Mac the wrong refusal came. A test holds
+  the order with no `arch` given.
+- **A check nothing reached was removed**: the renderer's own look at the device's name,
+  which every caller has looked at already.
+- **The alteration runs' own mistakes**, each of which gave a run that proved nothing and
+  was run again: the copies had no prover to build, so the unaltered copy failed (the
+  script stopped, as it is written to); `DEV=CPU` on this machine, which has no clang;
+  and two runs started in one copy on the Mac. The copies now link the repository's
+  `prover`, and one run is in a copy at a time.
+- **The Mac's packs** are in `~/code/tinystark-work/packs` there: `test`, `deit`, `mid-a`,
+  `mid-b` and `apple7`. They are step 4's to load.
+- **Where things are**: `~/.cache/tinystark/mut13/mutate_metal3.py` (the alterations, run
+  with a copy's directory and the Python to use), `~/.cache/tinystark/metal/step3/`.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),

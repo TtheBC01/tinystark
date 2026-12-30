@@ -8,9 +8,11 @@
 //! and of what is counted: that the device did the work, and what was sent
 //! to it.
 //!
-//! **They need a card and a pack for it**, and continuous integration has
-//! neither. With no device named in the environment each test says so and
-//! passes:
+//! **They need a device and a pack for it**, and continuous integration
+//! has neither. With no device named in the environment each test says so
+//! and passes. The device is the one the build has a loader for, `DEVICE`,
+//! and nothing here names it but the tests of what its loader refuses,
+//! which are the loader's own. For a CUDA card:
 //!
 //! ```text
 //! python -m tinystark kernels <dir> --device CUDA --min-log-rows 4 \
@@ -31,8 +33,9 @@ use stwo::core::vcs::blake2_hash::Blake2sHasher;
 use tinystark_prover::kernels::{
     CardColumn, Constraint, ConstraintValue, DeviceConstraint, DeviceConstraintValue,
     DeviceEvaluation, DeviceQuotientTerm, Evaluation, Fold, Interpolation, KernelPack, Layout,
-    LookupEntry, LookupValue, Multiplicity, Place, Placed, QuotientTerm, DEVICE_PACK_VARIABLE,
-    DEVICE_VARIABLE, LOOKUP_ELEMENTS, QUOTIENT_CONSTANTS, WEIGHT_CONSTANTS,
+    LookupEntry, LookupValue, Multiplicity, Place, Placed, QuotientTerm, DEVICE, DEVICE_DIRECTORY,
+    DEVICE_LANGUAGE, DEVICE_PACK_VARIABLE, DEVICE_VARIABLE, LOOKUP_ELEMENTS, QUOTIENT_CONSTANTS,
+    WEIGHT_CONSTANTS,
 };
 
 type Four = [Vec<u32>; 4];
@@ -1523,7 +1526,7 @@ fn a_columns_rows_read_together_from_a_device_are_its_values() {
 fn device_pack() -> PathBuf {
     match std::env::var(DEVICE_PACK_VARIABLE) {
         Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-        _ => repository_pack().join("cuda"),
+        _ => repository_pack().join(DEVICE_DIRECTORY),
     }
 }
 
@@ -1606,12 +1609,16 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
         return;
     }
     let untouched = |images: Vec<u8>| images;
-    let replaced = |old: &'static str, new: &'static str| {
+    let replaced = |old: &str, new: &str| {
+        let (old, new) = (old.to_owned(), new.to_owned());
         move |text: String| {
-            assert!(text.contains(old), "{old:?} is not in the manifest");
-            text.replacen(old, new, 1)
+            assert!(text.contains(&old), "{old:?} is not in the manifest");
+            text.replacen(&old, &new, 1)
         }
     };
+    // The manifest's own words for the device and for what its kernels are.
+    let device = format!("\"device\": \"{DEVICE}\"");
+    let language = format!("\"language\": \"{DEVICE_LANGUAGE}\"");
     // What the manifest's head says.
     let cases: Vec<(&str, OfText, &str)> = vec![
         (
@@ -1621,19 +1628,22 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
         ),
         (
             "device",
-            Box::new(replaced("\"device\": \"CUDA\"", "\"device\": \"METAL\"")),
-            "the devices this prover has beyond the CPU are CUDA cards",
+            // A device no build has a loader for.
+            Box::new(replaced(&device, "\"device\": \"WEBGPU\"")),
+            "the device this prover has beyond the CPU is",
         ),
         (
             "cpu",
-            Box::new(replaced("\"device\": \"CUDA\"", "\"device\": \"CPU\"")),
-            "the devices this prover has beyond the CPU are CUDA cards",
+            Box::new(replaced(&device, "\"device\": \"CPU\"")),
+            "the device this prover has beyond the CPU is",
         ),
         (
             "language",
-            Box::new(replaced("\"language\": \"PTX\"", "\"language\": \"C\"")),
-            "whose kernels are PTX",
+            Box::new(replaced(&language, "\"language\": \"C\"")),
+            "whose kernels are",
         ),
+        // What a pack was compiled for is the loader's to read: these three
+        // are a CUDA card's.
         (
             "no-arch",
             Box::new(|text: String| {
@@ -1672,8 +1682,8 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
         (
             "field",
             Box::new(replaced(
-                "\"language\": \"PTX\",",
-                "\"language\": \"PTX\", \"note\": 1,",
+                &format!("{language},"),
+                &format!("{language}, \"note\": 1,"),
             )),
             "unknown field",
         ),
@@ -2190,11 +2200,16 @@ fn a_device_is_named_by_one_of_two_names_and_its_pack_is_looked_for() {
         Ok(_) => panic!("opened on {device}"),
         Err(why) => why,
     };
-    for device in ["cuda", "GPU", "METAL", ""] {
+    for device in ["cuda", "GPU", "WEBGPU", ""] {
         assert!(refused(device).contains("unknown device"), "{device}");
     }
-    // The repository keeps no pack for a card: it is a machine's.
-    assert!(refused("CUDA").contains("cuda"));
+    // The repository keeps no pack for a device: it is a machine's.
+    assert!(refused(DEVICE).contains(DEVICE_DIRECTORY));
+    // What a pack calls the device, where it is and what its kernels are
+    // compiled to are what the Python side writes: for a CUDA card these.
+    if DEVICE == "CUDA" {
+        assert_eq!((DEVICE_DIRECTORY, DEVICE_LANGUAGE), ("cuda", "PTX"));
+    }
     assert_eq!(
         KernelPack::open_on(&repository_pack(), &build_dir(), "CPU")
             .unwrap()
@@ -2259,7 +2274,7 @@ fn best(mut work: impl FnMut()) -> f64 {
 ///
 /// ```text
 /// TINYSTARK_DEVICE=CUDA TINYSTARK_DEVICE_PACK=<dir>/cuda cargo test --release \
-///     --features tinygrad-backend --test kernels_cuda -- --ignored --nocapture
+///     --features tinygrad-backend --test kernels_device -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "timings, for a machine with a card"]

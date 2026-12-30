@@ -24,8 +24,8 @@ use std::sync::atomic::Ordering;
 
 use stwo::core::utils::offset_bit_reversed_circle_domain_index;
 
-use super::cuda;
-use super::opening::{further, keep_four, spread, Held};
+use super::card;
+use super::opening::{keep_four, spread, Held};
 use super::resident::{self, CardColumn, Layout, Placed};
 use super::secure::{copy_out, in_runs_of, order_of, Chain, Ordered, MAX_DEVICE_LOG_ROWS};
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
@@ -193,7 +193,7 @@ impl ConstraintKernel {
 
     /// A constraint's kernel of a pack for a card.
     pub(super) fn on_card(
-        kernel: cuda::Kernel,
+        kernel: card::Kernel,
         log_rows: u32,
         values: usize,
         base: usize,
@@ -401,7 +401,7 @@ impl KernelPack {
             .map(|(_, column)| column.place(Layout::Held))
             .collect();
         let before = accumulator.map(|column| column.place(Layout::Held));
-        let card = cuda::device()?;
+        let card = card::device()?;
         let session = &mut card.session()?;
         let mut held = Held::default();
         resident::make_room(session, 4 * COORDINATES * rows)?;
@@ -409,7 +409,7 @@ impl KernelPack {
         for place in &places {
             there.push(held.there(session, place, rows)?);
         }
-        let mut sums_before = [0; COORDINATES];
+        let mut sums_before = [card::Address::NONE; COORDINATES];
         let mut made = [0; COORDINATES];
         for ((before, sums_before), made) in before.iter().zip(&mut sums_before).zip(&mut made) {
             *sums_before = held.there(session, before, rows)?;
@@ -423,7 +423,7 @@ impl KernelPack {
             there[which]
         };
         // Each column that is read at another row, moved there once.
-        let mut moved: Vec<((*const (), isize), cuda::Address)> = Vec::new();
+        let mut moved: Vec<((*const (), isize), card::Address)> = Vec::new();
         for value in constraints.iter().flat_map(|one| &one.values) {
             let key = (same(value.column), value.offset);
             if value.offset == 0 || moved.iter().any(|(known, _)| *known == key) {
@@ -466,7 +466,7 @@ impl KernelPack {
         let run = block.min(1 << table_log_size);
         for first in (0..rows).step_by(block) {
             for (c, before) in sums_before.into_iter().enumerate() {
-                session.copy(held.at(turn[0], c * block), further(before, first), block)?;
+                session.copy(held.at(turn[0], c * block), before.further(first), block)?;
             }
             let mut sums = 0;
             for ((constraint, kernel), of_one) in constraints.iter().zip(&kernels).zip(&constants) {
@@ -478,7 +478,7 @@ impl KernelPack {
                         let found = moved.iter().find(|(known, _)| *known == key);
                         found.expect("every such column was moved above").1
                     };
-                    session.copy(held.at(gathered, slot * block), further(from, first), block)?;
+                    session.copy(held.at(gathered, slot * block), from.further(first), block)?;
                 }
                 // After its values, the four coordinates of each row's
                 // coefficient: its coset's.
