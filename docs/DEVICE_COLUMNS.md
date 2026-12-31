@@ -1055,12 +1055,21 @@ name, `./run.sh measure collect`.
   machine's timings. `SEGMENTS="000 004 009"` times the three that were measured here, and
   `ROUNDS`, `CPU_ROUNDS` and `SIMD_ROUNDS` say how many of each.
 
+- **Since 2026-12-31 the two scripts take a device and a model that is not a chain**, for
+  [the measurement on a Mac](METAL_ONE_MEMORY.md#step-56-what-a-mac-gains). `DEVICE` names
+  the device to `run.sh`: `CUDA`, which it is unless said, or `METAL`, which it is on macOS.
+  `MODEL`, `RUN` and `PROOF` name a model that is one directory to `pack.sh`, which packs
+  it as a chain of one segment. Which way goes first now changes each round. For a card
+  and SmolLM2 the commands above are as they were, and the scripts were tried here again
+  from end to end, on the 3080.
+
 ### What comes back, and what it answers
 
 `results/summary.txt` has, for each segment: the seconds of every proof each way and the
-middle one; the chain, as the middle runs added up; where a proof's seconds went through the
-card and on the CPU's kernels; and what the card held, was sent and gave back. It says in a
-line whether the card held every segment, which is whether any column was moved out.
+middle one; the chain, as the middle runs added up; the most memory a proof held; where a
+proof's seconds went each of the three ways; what the device held, was sent and gave back;
+and which operations the device's pack has no kernel for, which are the host's. It says in
+a line whether the device held every segment, which is whether any column was moved out.
 
 That answers what the plan asks of this step, the timings and what is still on the host,
 and what earlier steps left open:

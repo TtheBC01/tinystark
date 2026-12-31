@@ -10,8 +10,8 @@
 //!   A driver that is to read them takes a [`Pinned`] of it, which is where
 //!   they are for as long as it is held.
 //! - **A budget.** The card's columns may take so many bytes of its memory:
-//!   what was free when the card was opened less a margin, or what
-//!   [`DEVICE_MEMORY_VARIABLE`] says. When a column is to be kept and the
+//!   what the device's loader says, which for a card is what was free when
+//!   it was opened less a margin, or what [`DEVICE_MEMORY_VARIABLE`] says. When a column is to be kept and the
 //!   budget is spent, the columns used longest ago are **moved out**:
 //!   fetched, if the host has no copy, and their memory given back. A proof
 //!   larger than the card runs, more slowly, and one that fits moves
@@ -19,6 +19,21 @@
 //!   the operation that made it is done.
 //! - **Nothing is computed here.** A column moved out is the bytes the card
 //!   held, in the order the host holds them.
+//!
+//! - **A column lent.** Where a device's memory is the host's, a column in
+//!   the host's memory is lent to it and not sent: [`LentColumn`]. A driver
+//!   reads it as it reads a column that is on the device. It takes none of
+//!   the device's memory, is on no list and is never moved out, and it is
+//!   given back, after the kernels that read it have run, before the host
+//!   writes or frees the memory (`docs/METAL_ONE_MEMORY.md`).
+//! - **A column made in the host's memory.** Where a device's memory is the
+//!   host's, what its kernels make to be kept as a column is written in
+//!   memory of the host's, lent to be written: [`column_buffer`]. The
+//!   column owns that memory. The host reads it where it lies, once the
+//!   kernels that write it have run, and nothing is fetched:
+//!   [`CardColumn::host_memory`]. Like a column lent it takes none of the
+//!   device's memory, is on no list and is never moved out, and once it is
+//!   kept nothing is written to it through the device.
 //!
 //! One lock is the card's, [`card::Session`], and each column has its own
 //! for where its values are. A thread takes the card's first and a column's
@@ -35,6 +50,7 @@ use stwo::prover::backend::Column;
 use super::card::{self, Address, Buffer, Session};
 use super::fft;
 use super::secure::{order_of, Ordered};
+use super::traffic::For;
 use super::{ArgumentJson, KernelJson, KernelPack, Wanted};
 
 /// How many values the host has read of columns that are on a device, a
@@ -98,15 +114,13 @@ impl KernelPack {
 }
 
 /// The environment variable that says how many bytes of a device's memory
-/// its columns may take: a whole number. Unset, it is what the device had
-/// free when it was opened, less [`MARGIN_BYTES`]. `0` keeps no column on
-/// the device past the operation that made it.
+/// its columns may take: a whole number. Unset, it is the device's loader's
+/// to say: for a card, what it had free when it was opened less a margin;
+/// for the GPU of a Mac, whose memory is the host's too, an eighth of what
+/// Metal recommends a process use. `0` keeps no column on the device past the
+/// operation that made it. A column written in the host's memory, on a
+/// device whose memory is the host's, takes none of it and is not counted.
 pub const DEVICE_MEMORY_VARIABLE: &str = "TINYSTARK_DEVICE_MEMORY";
-
-/// What is left of a card's free memory for everything that is not a
-/// column: the buffers of a launch, those kept for the next launch, and a
-/// tree's hashes on their way to the host.
-const MARGIN_BYTES: usize = 2 << 30;
 
 /// The order a column's values are in on the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +167,14 @@ struct Resident {
     /// The rows that were read from the card together, and their values:
     /// see [`KernelPack::read_rows`].
     opened: Mutex<Option<Opened>>,
+    /// The column in the host's memory, if the device's kernels wrote it
+    /// there: then the buffer the column has is this memory, lent. It is
+    /// read where it lies, by the host and by kernels, and written by no
+    /// one, from when the column is kept until it is taken or dropped.
+    home: Option<BaseColumn>,
+    /// Whether the kernels that write `home` may not have run: the host
+    /// waits for them before it first reads.
+    unsettled: AtomicBool,
     state: Mutex<Where>,
 }
 
@@ -175,7 +197,12 @@ impl Drop for Resident {
             .state
             .get_mut()
             .unwrap_or_else(|held| held.into_inner());
-        if let Where::Card(buffer) = std::mem::replace(state, Where::Gone) {
+        if let Where::Card(mut buffer) = std::mem::replace(state, Where::Gone) {
+            // The memory a buffer is goes with it, to be freed after it has
+            // been given back and never before.
+            if let Some(home) = self.home.take() {
+                buffer.give_home(Box::new(home));
+            }
             // Not given back here: the thread that drops a column may hold
             // the card.
             if let Ok(card) = card::device() {
@@ -199,8 +226,9 @@ pub(super) struct Registry {
 }
 
 impl Registry {
-    /// The list for a card that has `free` bytes of memory free.
-    pub(super) fn new(free: usize) -> Result<Self, String> {
+    /// The list for a device whose columns may take `room` bytes of its
+    /// memory, where [`DEVICE_MEMORY_VARIABLE`] does not say otherwise.
+    pub(super) fn new(room: usize) -> Result<Self, String> {
         let budget = match std::env::var(DEVICE_MEMORY_VARIABLE) {
             Ok(bytes) if !bytes.trim().is_empty() => {
                 bytes.trim().parse::<usize>().map_err(|_| {
@@ -210,7 +238,7 @@ impl Registry {
                     )
                 })?
             }
-            _ => free.saturating_sub(MARGIN_BYTES),
+            _ => room,
         };
         Ok(Self {
             budget,
@@ -383,14 +411,35 @@ impl Placed for &[u32] {
 impl CardColumn {
     /// The buffer, which a driver has filled or launched the kernels that
     /// fill it, as a column that stays on the card.
-    pub(super) fn keep(session: &mut Session<'_>, buffer: Buffer, layout: Layout) -> Self {
+    ///
+    /// One that is memory of the host's, from [`column_buffer`], is a
+    /// column in the host's memory: sealed, so that nothing is written to
+    /// it through the device from here on, and on no list, taking none of
+    /// the device's memory.
+    pub(super) fn keep(session: &mut Session<'_>, mut buffer: Buffer, layout: Layout) -> Self {
+        // The host's bytes and the device's are the same bytes: a column
+        // in the host's memory is in the order the host holds one.
+        assert!(
+            !buffer.has_home() || layout.is(Layout::Held, buffer.words()),
+            "a column written in the host's memory in an order that is not the host's"
+        );
+        let home = buffer.take_home().map(|home| {
+            *home
+                .downcast::<BaseColumn>()
+                .expect("what owns a buffer's memory is the column it was made of")
+        });
+        if home.is_some() {
+            session.seal(&buffer);
+        }
         let list = session.columns();
         let id = list.next;
         list.next += 1;
         list.clock += 1;
         list.kept += 1;
-        list.held += buffer.bytes();
-        list.most = list.most.max(list.held);
+        if home.is_none() {
+            list.held += buffer.bytes();
+            list.most = list.most.max(list.held);
+        }
         let column = Arc::new(Resident {
             id,
             words: buffer.words(),
@@ -399,10 +448,91 @@ impl CardColumn {
             used: AtomicU64::new(list.clock),
             host_has: AtomicBool::new(false),
             opened: Mutex::new(None),
+            unsettled: AtomicBool::new(home.is_some()),
+            home,
             state: Mutex::new(Where::Card(buffer)),
         });
-        list.columns.insert(id, Arc::downgrade(&column));
+        if column.home.is_none() {
+            list.columns.insert(id, Arc::downgrade(&column));
+        }
         Self(column)
+    }
+
+    /// A buffer that is memory of the host's, lent, as a column a driver
+    /// reads on the device: on no list, and so of no budget and never
+    /// moved out. The host has its values: they are its own.
+    fn lent(session: &mut Session<'_>, buffer: Buffer) -> Self {
+        assert!(buffer.is_lent());
+        let list = session.columns();
+        let id = list.next;
+        list.next += 1;
+        list.clock += 1;
+        Self(Arc::new(Resident {
+            id,
+            words: buffer.words(),
+            layout: Layout::Held,
+            pins: AtomicUsize::new(0),
+            used: AtomicU64::new(list.clock),
+            host_has: AtomicBool::new(true),
+            opened: Mutex::new(None),
+            home: None,
+            unsettled: AtomicBool::new(false),
+            state: Mutex::new(Where::Card(buffer)),
+        }))
+    }
+
+    /// Whether the column is in the host's memory, where the device's
+    /// kernels wrote it: [`CardColumn::host_memory`].
+    pub fn is_in_host_memory(&self) -> bool {
+        self.0.home.is_some()
+    }
+
+    /// The column in the host's memory, if the device's kernels wrote it
+    /// there: read where it lies, once the kernels that write it have run,
+    /// which the first asking waits for. Nothing is fetched, and the
+    /// device's kernels go on reading the same memory.
+    ///
+    /// It may take the device, and so is not asked by a thread that holds
+    /// it.
+    pub fn host_memory(&self) -> Result<Option<&BaseColumn>, String> {
+        let Some(home) = &self.0.home else {
+            return Ok(None);
+        };
+        if self.0.unsettled.load(Ordering::Acquire) {
+            let session = card::device()?.session()?;
+            if let Where::Card(buffer) = &*self.0.state() {
+                session.settle(buffer)?;
+            }
+            self.0.unsettled.store(false, Ordering::Release);
+        }
+        Ok(Some(home))
+    }
+
+    /// The column in the host's memory, and no longer the device's: for a
+    /// column that [`CardColumn::is_in_host_memory`]. The buffer that is
+    /// that memory is given back first, once the kernels that read or
+    /// write it have run, so the memory is the host's alone, to write or
+    /// to free.
+    ///
+    /// It takes the device, and so is not asked by a thread that holds it.
+    pub fn into_host_memory(mut self) -> Result<BaseColumn, String> {
+        assert!(self.is_in_host_memory());
+        {
+            // The device first and the column second, as everywhere.
+            let mut session = card::device()?.session()?;
+            let lent = std::mem::replace(&mut *self.0.state(), Where::Gone);
+            if let Where::Card(buffer) = lent {
+                let settled = session.settle(&buffer);
+                session.release(buffer);
+                settled?;
+            }
+        }
+        let column = Arc::get_mut(&mut self.0)
+            .expect("a column in the host's memory is on no list, and has one owner");
+        Ok(column
+            .home
+            .take()
+            .expect("in the host's memory, as asserted"))
     }
 
     /// Says that the host has the column's values too, in the order it
@@ -458,7 +588,7 @@ impl CardColumn {
             fft::touch(words_of_mut(&mut made), threads);
             made
         });
-        let mut session = card::device()?.session()?;
+        let mut session = card::device()?.session_for(For::ToHost)?;
         let mut state = self.0.state();
         match std::mem::replace(&mut *state, Where::Gone) {
             Where::Card(buffer) => {
@@ -494,7 +624,7 @@ impl CardColumn {
         if rows.is_empty() || !self.0.layout.is(Layout::Held, self.0.words) {
             return Ok(rows.is_empty().then(Vec::new));
         }
-        let mut session = card::device()?.session()?;
+        let mut session = card::device()?.session_for(For::Rows)?;
         let state = self.0.state();
         let Where::Card(buffer) = &*state else {
             return Ok(None);
@@ -540,7 +670,7 @@ impl CardColumn {
         if !self.0.layout.is(Layout::Held, self.0.words) {
             return Ok(None);
         }
-        let session = card::device()?.session()?;
+        let session = card::device()?.session_for(For::Rows)?;
         let state = self.0.state();
         let Where::Card(buffer) = &*state else {
             return Ok(None);
@@ -549,6 +679,98 @@ impl CardColumn {
         session.fetch(buffer, index, &mut value)?;
         READ.fetch_add(1, Ordering::Relaxed);
         Ok(Some(value[0]))
+    }
+}
+
+/// A column in the host's memory, lent to a device whose memory is the
+/// host's: the device's kernels read it where it lies, and nothing is sent.
+///
+/// Dropped, it is given back: the thread waits for the kernels that read
+/// the column, and from then on the memory is the host's alone. So it is
+/// dropped before the memory is written or freed, and never by a thread
+/// that holds the device.
+pub struct LentColumn(CardColumn);
+
+impl std::fmt::Debug for LentColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LentColumn")
+            .field("words", &self.0.words())
+            .finish()
+    }
+}
+
+impl LentColumn {
+    /// The values where the device reads them, for as long as what is
+    /// returned is held.
+    pub fn pin(&self) -> Result<Option<Pinned<'_>>, String> {
+        self.0.pin()
+    }
+
+    /// How many values were lent.
+    pub fn words(&self) -> usize {
+        self.0.words()
+    }
+}
+
+impl Drop for LentColumn {
+    fn drop(&mut self) {
+        // The device first and the column second, as everywhere.
+        let session = card::device().and_then(|card| card.session());
+        let lent = std::mem::replace(&mut *self.0 .0.state(), Where::Gone);
+        if let (Ok(mut session), Where::Card(buffer)) = (session, lent) {
+            // Waits for the kernels that read the buffer.
+            session.release(buffer);
+        }
+    }
+}
+
+impl KernelPack {
+    /// `values`, which are in the host's memory, lent to the device: a
+    /// column its kernels read where it lies. Nothing, if the pack has no
+    /// device, if the device's memory is not the host's, or if the memory
+    /// is not what the device takes: whole pages that begin at a page,
+    /// which the host's allocations of 256 kB and more are on a Mac. What
+    /// is not lent is sent, as it was.
+    ///
+    /// It may take the device, and so is not asked by a thread that holds
+    /// it.
+    ///
+    /// # Safety
+    ///
+    /// `values` stay as they are, not written and not freed, until what is
+    /// returned has been dropped.
+    pub unsafe fn lend_to_device(&self, values: &[u32]) -> Result<Option<LentColumn>, String> {
+        if self.device.is_none() || !card::LENDS {
+            return Ok(None);
+        }
+        let session = &mut card::device()?.session()?;
+        // SAFETY: the caller's.
+        let Some(buffer) = (unsafe { session.lend(values.as_ptr(), values.len()) }) else {
+            return Ok(None);
+        };
+        Ok(Some(LentColumn(CardColumn::lent(session, buffer))))
+    }
+
+    /// How many times this process has lent the device memory of the
+    /// host's, how many bytes that was, and how many of those the device
+    /// has still: nothing, for a pack with no device and for a device
+    /// whose memory is its own.
+    pub fn device_lent(&self) -> (u64, u64, u64) {
+        match (&self.device, card::device()) {
+            (Some(_), Ok(card)) => card.lent(),
+            _ => (0, 0, 0),
+        }
+    }
+
+    /// How many times this process has lent the device memory of the
+    /// host's to be written, and how many bytes that was: columns its
+    /// kernels made where the host reads them. Those not given back are
+    /// among the third of [`KernelPack::device_lent`].
+    pub fn device_written(&self) -> (u64, u64) {
+        match (&self.device, card::device()) {
+            (Some(_), Ok(card)) => card.written(),
+            _ => (0, 0),
+        }
     }
 }
 
@@ -604,7 +826,11 @@ pub(super) fn move_one_out(session: &mut Session<'_>) -> Result<bool, String> {
         let threads = crate::util::threads::worker_threads();
         // Its memory written to first, as for any fetch: see `fft::touch`.
         fft::touch(words_of_mut(&mut into), threads);
-        if let Err(why) = fetch(session, &buffer, column.layout, &mut into, threads) {
+        // Counted as what it is, whatever the thread took the card for.
+        let was = session.doing(For::MovedOut);
+        let fetched = fetch(session, &buffer, column.layout, &mut into, threads);
+        session.doing(was);
+        if let Err(why) = fetched {
             *state = Where::Card(buffer);
             return Err(why);
         }
@@ -616,6 +842,50 @@ pub(super) fn move_one_out(session: &mut Session<'_>) -> Result<bool, String> {
     list.moved_out += 1;
     session.release(buffer);
     Ok(true)
+}
+
+/// Whether a result of `words` values that is kept as a column is written
+/// in the host's memory: where the device's memory is the host's, and the
+/// values are enough to be lent.
+pub(super) const fn made_in_host(words: usize) -> bool {
+    card::LENDS && card::lends(words)
+}
+
+/// A buffer of `words` values for a result that is to be kept as a column
+/// in the order the host holds one, [`Layout::Held`]. Where the device's
+/// memory is the host's it is memory of the host's, lent to be written: a
+/// column's own, which the buffer keeps until [`CardColumn::keep`] takes
+/// it. It takes none of the device's memory, and no room is made for it.
+///
+/// Elsewhere, and where the device does not take the memory, it is the
+/// device's own, and room is made in the budget for it first, as
+/// [`make_room`] does: for it and for `others`, the bytes of the buffers
+/// the caller has taken for columns and not yet kept, which the budget does
+/// not count until they are.
+pub(super) fn column_buffer(
+    session: &mut Session<'_>,
+    words: usize,
+    others: usize,
+) -> Result<Buffer, String> {
+    if made_in_host(words) {
+        // SAFETY: every value is written by the kernels the caller
+        // launches, or the column is dropped unread: the host reads it
+        // through `CardColumn::host_memory` alone, which waits for them.
+        let mut home = unsafe { BaseColumn::uninitialized(words) };
+        let into = words_of_mut(&mut home).as_mut_ptr();
+        // SAFETY: the words are the column's own, and stay where they are
+        // when the column is moved. The column is the buffer's, and then
+        // the `CardColumn`'s that keeps the buffer, which lets the host
+        // read it once its kernels have run and hands it out to be written
+        // or freed only when the buffer has been given back.
+        match unsafe { session.lend_to_write(into, words, Box::new(home)) } {
+            Ok(buffer) => return Ok(buffer),
+            // Not memory the device takes: the device's own, then.
+            Err(home) => drop(home),
+        }
+    }
+    make_room(session, others + 4 * words)?;
+    session.buffer(words)
 }
 
 /// Makes room in the budget for `bytes` more of columns, by moving out
@@ -799,5 +1069,254 @@ mod tests {
         assert!(*words_of(&fresh.to_host(1).unwrap()) == right[..WORDS]);
         let again = fresh.to_host(1).unwrap_err();
         assert!(again.contains("taken before"), "{again}");
+    }
+    /// What a test asks of a device it holds: some values of a buffer.
+    fn read(session: &Session<'_>, buffer: &Buffer, words: usize) -> Vec<u32> {
+        let mut values = vec![0u32; words];
+        session.fetch(buffer, 0, &mut values).unwrap();
+        values
+    }
+
+    /// A result that is kept as a column is written in the host's memory
+    /// where that is the device's: it takes none of the device's, is on no
+    /// list, is written no more once it is kept, and the host reads it
+    /// where it lies with nothing fetched. On a card it is the card's, as
+    /// it was.
+    ///
+    /// Run with a device named, as `tests/kernels_device.rs` says.
+    #[test]
+    fn a_column_is_made_in_the_hosts_memory_where_that_is_the_devices() {
+        crate::backend::TinygradBackend::use_test_kernels();
+        let pack = crate::backend::TinygradBackend::kernels().unwrap();
+        if pack.device().is_none() {
+            eprintln!("no device is named: not run");
+            return;
+        }
+        let card = card::device().unwrap();
+        // The least that is lent, and half of it, which is not.
+        let least = 1usize << 16;
+        assert_eq!(made_in_host(least), card::LENDS);
+        assert!(!made_in_host(least / 2) && !made_in_host(least - 1));
+        let values: Vec<u32> = (0..2 * least as u32)
+            .map(|at| at.wrapping_mul(0x9e37_79b9) >> 1)
+            .collect();
+        for words in [2 * least, least, least / 2] {
+            let in_host = made_in_host(words);
+            let mut session = card.session().unwrap();
+            let from = session.buffer(words).unwrap();
+            session.send(&from, 0, &values[..words]).unwrap();
+            let (lent, written) = (card.lent(), card.written());
+            let buffer = column_buffer(&mut session, words, 0).unwrap();
+            // The list as it is now: room was made for the buffer when it
+            // was taken, if it takes the device's memory.
+            let list = session.columns();
+            let before = (list.columns.len(), list.held, list.kept);
+            assert_eq!(buffer.is_lent(), in_host, "{words} words");
+            assert_eq!(buffer.words(), words);
+            let wrote = if in_host {
+                (1, 4 * words as u64)
+            } else {
+                (0, 0)
+            };
+            assert_eq!(
+                card.written(),
+                (written.0 + wrote.0, written.1 + wrote.1),
+                "{words} words"
+            );
+            // What makes the column is launched, and then it is kept: a
+            // copy, behind enough others that it has not run when the host
+            // first asks for the column.
+            let at = buffer.at(0);
+            let scratch = session.buffer(words).unwrap();
+            for _ in 0..48 {
+                session.copy(scratch.at(0), from.at(0), words).unwrap();
+            }
+            session.release(scratch);
+            session.copy(at, from.at(0), words).unwrap();
+            let column = CardColumn::keep(&mut session, buffer, Layout::Held);
+            assert_eq!(column.is_in_host_memory(), in_host);
+            assert_eq!(column.words(), words);
+            let list = session.columns();
+            let after = (list.columns.len(), list.held, list.kept);
+            if in_host {
+                // On no list, and none of the device's memory.
+                assert_eq!(after, (before.0, before.1, before.2 + 1));
+                assert_eq!(card.lent().2, lent.2 + 1);
+                // Kept, it is written no more through the device.
+                let write = std::panic::AssertUnwindSafe(|| {
+                    let _ = session.copy(at, from.at(0), 8);
+                });
+                assert!(
+                    std::panic::catch_unwind(write).is_err(),
+                    "written when kept"
+                );
+            } else {
+                assert_eq!(after, (before.0 + 1, before.1 + 4 * words, before.2 + 1));
+            }
+            session.release(from);
+            drop(session);
+
+            // The host reads it where it lies, once the kernels that write
+            // it have run. (That nothing is fetched for it is counted where
+            // the device is one test's alone: `tests/backend_device.rs`.)
+            let home = column.host_memory().unwrap();
+            assert_eq!(home.is_some(), in_host);
+            if let Some(home) = home {
+                assert!(*words_of(home) == values[..words], "{words} words");
+                // Asked again, by a thread that holds the device: it is
+                // not taken a second time, the kernels having run.
+                let session = card.session().unwrap();
+                let again = column.host_memory().unwrap().expect("in the host's memory");
+                assert!(std::ptr::eq(again, home));
+                drop(session);
+            }
+            // The device reads the same memory, where it wrote it. (A
+            // card's column may have been moved out for another test's.)
+            // Held no longer than this: a column is not taken while a
+            // driver holds it, which the compiler sees to.
+            {
+                let pinned = column.pin().unwrap();
+                assert!(
+                    pinned.is_some() || !in_host,
+                    "moved out of the host's memory"
+                );
+                if let Some(pinned) = &pinned {
+                    assert!(pinned.address() == at);
+                    let mut session = card.session().unwrap();
+                    let into = session.buffer(64).unwrap();
+                    let last = pinned.address().further(words - 64);
+                    session.copy(into.at(0), last, 64).unwrap();
+                    let got = read(&session, &into, 64);
+                    session.release(into);
+                    assert_eq!(got, values[words - 64..words]);
+                }
+            }
+            // Fetched whole, it is a copy, and the column is where it was.
+            assert!(*words_of(&column.to_host(2).unwrap()) == values[..words]);
+            assert!(column.pin().unwrap().is_some() || !in_host);
+            if in_host && words > least {
+                // Its bytes are the host's own, so it is kept in no order
+                // but the host's: in the order a kernel reads coefficients
+                // it would be refused. (What is refused is not given back:
+                // the test leaves one buffer with Metal.)
+                let mut session = card.session().unwrap();
+                let buffer = column_buffer(&mut session, words, 0).unwrap();
+                assert!(buffer.is_lent());
+                let keep = std::panic::AssertUnwindSafe(|| {
+                    CardColumn::keep(&mut session, buffer, Layout::Natural)
+                });
+                assert!(std::panic::catch_unwind(keep).is_err(), "kept transposed");
+            }
+            if in_host {
+                // Taken: the same memory, with nothing copied, and no
+                // longer the device's.
+                let was = words_of(column.host_memory().unwrap().unwrap()).as_ptr();
+                let taken = column.into_host_memory().unwrap();
+                assert_eq!(words_of(&taken).as_ptr(), was);
+                assert!(*words_of(&taken) == values[..words]);
+            }
+        }
+    }
+
+    /// Room is made in the budget for a column that takes the device's
+    /// memory, when its buffer is taken, and for the columns its maker has
+    /// taken and not kept. None is made for one written in the host's
+    /// memory: nothing is moved out for it.
+    #[test]
+    fn room_is_made_for_a_column_that_takes_the_devices_memory_and_for_no_other() {
+        crate::backend::TinygradBackend::use_test_kernels();
+        let pack = crate::backend::TinygradBackend::kernels().unwrap();
+        if pack.device().is_none() {
+            eprintln!("no device is named: not run");
+            return;
+        }
+        let card = card::device().unwrap();
+        const SMALL: usize = (1 << 12) + 40;
+        const LARGE: usize = 1 << 17;
+        assert_eq!(made_in_host(LARGE), card::LENDS);
+        // All of it with the device held: no other test's column comes or
+        // goes meanwhile. Four columns of the test's, so that there are
+        // some to move out each time.
+        let mut session = card.session().unwrap();
+        let ours: Vec<CardColumn> = (0..4)
+            .map(|_| {
+                let buffer = session.buffer(SMALL).unwrap();
+                session.send(&buffer, 0, &[9; SMALL]).unwrap();
+                CardColumn::keep(&mut session, buffer, Layout::Held)
+            })
+            .collect();
+        // Other tests' columns stay where they are: held as a driver that
+        // reads one holds it, they are not moved out, and what goes is the
+        // test's own.
+        let mine: Vec<u64> = ours.iter().map(CardColumn::id).collect();
+        let theirs: Vec<Arc<Resident>> = session
+            .columns()
+            .columns
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|column| !mine.contains(&column.id))
+            .collect();
+        for column in &theirs {
+            column.pins.fetch_add(1, Ordering::AcqRel);
+        }
+        let was = session.columns().budget;
+        // With no room for anything more, what is moved out for a buffer
+        // of `words` values when `others` bytes are taken and not kept.
+        let mut moved_for = |words: usize, others: usize| {
+            let list = session.columns();
+            list.budget = list.held;
+            let (moved, held) = (list.moved_out, list.held);
+            let buffer = column_buffer(&mut session, words, others);
+            let list = session.columns();
+            let gone = (list.moved_out - moved, held - list.held);
+            (buffer, gone)
+        };
+        let (small, for_small) = moved_for(SMALL, 0);
+        let (after, for_others) = moved_for(SMALL, 4 * SMALL);
+        let (large, for_large) = moved_for(LARGE, 0);
+        // And one that would be written in the host's memory, of memory
+        // the device does not take: the device's own, with room made.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            card::LENT_NONE.set(true);
+            let (refused, for_refused) = moved_for(LARGE, 0);
+            card::LENT_NONE.set(false);
+            let refused = refused.unwrap();
+            assert!(!refused.is_lent(), "lent, where Metal made no buffer");
+            assert_eq!(for_refused, (1, 4 * SMALL));
+            session.release(refused);
+        }
+        session.columns().budget = was;
+        for column in &theirs {
+            column.pins.fetch_sub(1, Ordering::Release);
+        }
+        let buffers = [small, after, large].map(Result::unwrap);
+        assert!(!buffers[0].is_lent() && !buffers[1].is_lent());
+        assert_eq!(buffers[2].is_lent(), card::LENDS);
+        for buffer in buffers {
+            session.release(buffer);
+        }
+        drop(session);
+        drop(theirs);
+        // A small column has room made for it, as many bytes as it is: one
+        // of the test's four goes. And for what its maker has taken
+        // besides: two go.
+        assert_eq!(for_small, (1, 4 * SMALL));
+        assert_eq!(for_others, (2, 2 * 4 * SMALL));
+        // One written in the host's memory has none made: nothing goes
+        // for it. A card makes room for it as for any, with what there is.
+        if card::LENDS {
+            assert_eq!(
+                for_large,
+                (0, 0),
+                "moved out for a column that takes no room"
+            );
+        } else {
+            assert_eq!(for_large, (1, 4 * SMALL));
+        }
+        // Whatever went, the columns are their values.
+        for column in &ours {
+            assert!(*words_of(&column.to_host(1).unwrap()) == [9; SMALL]);
+        }
     }
 }

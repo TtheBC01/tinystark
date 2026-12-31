@@ -29,9 +29,10 @@ use std::sync::atomic::Ordering;
 use stwo::core::utils::{bit_reverse_index, coset_index_to_circle_domain_index};
 
 use super::card;
-use super::opening::{spread, Held};
+use super::opening::{spread, Held, Lending};
 use super::resident::{self, CardColumn, Layout};
 use super::secure::{copy_out, in_runs_of, order_of, MAX_DEVICE_LOG_ROWS, MIN_SECURE_LOG_ROWS};
+use super::traffic::For;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// A value of the extension field is four of the base field.
@@ -439,14 +440,22 @@ impl KernelPack {
         };
         let block = 1usize << log_block;
         let card = card::device()?;
-        let session = &mut card.session()?;
+        let session = &mut card.session_for(For::Lookup)?;
+        // What the entries read is lent for the call, where the device
+        // takes it, and sent where it does not.
+        let mut lending = Lending::new(session);
         let mut held = Held::default();
-        resident::make_room(session, 4 * COORDINATES * rows * columns.len())?;
         let mut there = Vec::with_capacity(read.len());
         for of in &read {
-            let which = held.sent(session, of)?;
-            there.push(held.at(which, 0));
+            there.push(match lending.lend(of) {
+                Some(lent) => lent,
+                None => {
+                    let which = held.sent(lending.session(), of)?;
+                    held.at(which, 0)
+                }
+            });
         }
+        let session = lending.session();
         let at = |of: &[u32]| {
             let which = read.iter().position(|known| std::ptr::eq(*known, of));
             there[which.expect("every column was sent above")]
@@ -473,7 +482,7 @@ impl KernelPack {
             let kernel = &self.fractions[&(log_block, entries.len())];
             let mut mine = [0; COORDINATES];
             for which in &mut mine {
-                *which = held.take(session, rows)?;
+                *which = held.take_column(session, rows)?;
             }
             let into = mine.map(|which| held.at(which, 0));
             let previous = made.last().map(|last| last.map(|which| held.at(which, 0)));

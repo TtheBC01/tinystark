@@ -228,7 +228,7 @@ two seconds each, and then the compiler: a minute or two is a guess, once for a 
 | --- | --- | --- | --- |
 | The CPU | C | compiled once at setup, opened as a library | Now. It needs no accelerator, so every kernel is tested here and in continuous integration, on standard runners |
 | CUDA | PTX | the NVIDIA driver, three calls | [Built at step 8](#step-8-built-a-loader-for-a-cuda-card), on this machine's card |
-| Metal | Metal's shading language, compiled | Apple's Metal framework | [Planned](METAL_LOADER.md): approved on 2026-12-29. Its first step is done: tinygrad's kernels compile and compute on a Mac's GPU from tinygrad's own runtime. A Metal pack is written on a Mac with `--device METAL`. No loader is built, so the prover does not run on it |
+| Metal | Metal's shading language, compiled | Apple's Metal framework | [Planned](METAL_LOADER.md): approved on 2026-12-29. Its first step is done: tinygrad's kernels compile and compute on a Mac's GPU from tinygrad's own runtime. A prover built on a Mac loads a Metal pack and keeps columns on the GPU: every test of a device passes through it and proofs are the same bytes. [With no column copied either way, and the GPU left what it is quicker at](METAL_ONE_MEMORY.md), a proof on the one Mac measured takes a fifth less through Metal than on its processor |
 | WebGPU, OpenCL, AMD | each its own | each its own | After, one at a time |
 
 "Any accelerator tinygrad supports" is the direction; each one is work and is claimed when it

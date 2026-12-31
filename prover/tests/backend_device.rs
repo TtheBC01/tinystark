@@ -51,7 +51,9 @@ use stwo::prover::vcs_lifted::ops::MerkleOpsLifted;
 use stwo::prover::{AccumulationOps, CommitmentSchemeProver, CommitmentTreeProver, QuotientOps};
 use tinystark_prover::air::Bus;
 use tinystark_prover::backend::{ProverBackend, TinygradBackend};
-use tinystark_prover::kernels::{DeviceColumns, Direction, Fold, KernelPack, DEVICE_VARIABLE};
+use tinystark_prover::kernels::{
+    DeviceColumns, Direction, Fold, KernelPack, DEVICE, DEVICE_VARIABLE, LARGE_BYTES,
+};
 use tinystark_prover::prove::{Entry, Num, Val};
 
 /// How many times its trace a column is committed on, as a power of two.
@@ -324,13 +326,27 @@ fn a_tree_of_any_shape_is_the_simd_backends_with_room_for_every_column_some_or_n
         let trace = trace(&mut rng, &sizes);
         let theirs = commit::<SimdBackend>(&trace, lifting);
         let (their_layers, their_columns) = (layers(&theirs), evaluations(&theirs));
+        // What takes room: the columns the device extends, but for those it
+        // writes in host memory.
+        let takes_room = |log_size: u32| {
+            evaluated_there(&kernels, log_size) && !made_in_host(1 << (log_size + LOG_BLOWUP))
+        };
         let extended: usize = trace
             .iter()
-            .filter(|(log_size, _)| evaluated_there(&kernels, *log_size))
+            .filter(|(log_size, _)| takes_room(*log_size))
             .map(|(log_size, _)| 4usize << (log_size + LOG_BLOWUP))
             .sum();
-        // Room for every column, for none, and for about a third of them.
-        for room in [1 << 30, 0, extended / 3] {
+        let in_host = trace
+            .iter()
+            .filter(|(log_size, _)| evaluated_there(&kernels, *log_size) && !takes_room(*log_size))
+            .count();
+        // Room for every column, for none, and for about a third of them:
+        // the last where every column the device extends takes room. Of a
+        // tree with columns written in host memory, a third of the rest is
+        // less than one of the coefficients' columns, which take room too.
+        let rooms = [1 << 30, 0, extended / 3];
+        for room in &rooms[..if in_host == 0 { 3 } else { 2 }] {
+            let room = *room;
             let _room = Memory::of(&kernels, room);
             let before = counted(&kernels);
             let ours = commit::<TinygradBackend>(&trace, lifting);
@@ -339,13 +355,22 @@ fn a_tree_of_any_shape_is_the_simd_backends_with_room_for_every_column_some_or_n
                 layers(&ours) == their_layers,
                 "{sizes:?} with room for {room}"
             );
-            let on_device = ours.polynomials.iter();
-            let on_device = on_device.filter(|poly| poly.evals.values.is_on_device());
+            // A column the device wrote in host memory is there whatever
+            // room there is: it takes none.
+            let made_in_host = ours.polynomials.iter();
+            let made_in_host = made_in_host.filter(|poly| poly.evals.values.is_made_in_host());
+            assert_eq!(made_in_host.count(), in_host, "{sizes:?}");
+            let on_device = ours.polynomials.iter().filter(|poly| {
+                poly.evals.values.is_on_device() && !poly.evals.values.is_made_in_host()
+            });
             match room {
                 0 => {
                     // Every column was moved out as soon as it was made.
                     assert_eq!(on_device.count(), 0);
-                    assert_eq!(after.moved_out - before.moved_out, after.kept - before.kept);
+                    assert_eq!(
+                        after.moved_out - before.moved_out,
+                        after.kept - before.kept - in_host as u64
+                    );
                     assert_eq!(after.bytes, 0);
                 }
                 room if room < extended => {
@@ -356,8 +381,7 @@ fn a_tree_of_any_shape_is_the_simd_backends_with_room_for_every_column_some_or_n
                     assert!(after.most <= room, "{sizes:?}: {}", after.most);
                     // The columns made first are the ones that went, and
                     // the last made is there.
-                    let extended_there =
-                        |(log_size, _): &&(u32, Vec<u32>)| evaluated_there(&kernels, *log_size);
+                    let extended_there = |(log_size, _): &&(u32, Vec<u32>)| takes_room(*log_size);
                     let first = trace.iter().position(|column| extended_there(&column));
                     let last = trace.iter().rposition(|column| extended_there(&column));
                     let (first, last) = (first.unwrap(), last.unwrap());
@@ -520,6 +544,151 @@ fn a_column_written_on_the_host_is_never_read_on_the_device_again() {
     assert!(next::<TinygradBackend>(&layer) == above);
 }
 
+/// Whether the device's memory is the host's, so that a column in host
+/// memory is lent to it and not sent: the GPU of a Mac.
+fn lends() -> bool {
+    DEVICE == "METAL"
+}
+
+/// Whether a column of `words` values that the device makes is written in
+/// host memory, and so takes none of the device's and is never moved out:
+/// where the device's memory is the host's, a column large enough to be
+/// lent.
+fn made_in_host(words: usize) -> bool {
+    lends() && 4 * words >= LARGE_BYTES
+}
+
+#[test]
+fn a_column_in_host_memory_is_lent_where_the_devices_memory_is_the_hosts() {
+    let test = "a_column_in_host_memory_is_lent_where_the_devices_memory_is_the_hosts";
+    let Some((kernels, _alone)) = device(test) else {
+        return;
+    };
+    let _room = Memory::of(&kernels, 1 << 30);
+    let mut rng = Lcg(5401);
+    // The least a column is lent at: 2^16 values are 256 kB.
+    let log_size = 16;
+    let len = 1usize << log_size;
+    let bytes = 4 * len as u64;
+    let hashed = |column: &Col<TinygradBackend, BaseField>| leaves::<TinygradBackend>(column);
+
+    // A first column hashed: what a hash of this size sends once for all
+    // is sent now.
+    let values = column(&mut rng, len);
+    let first = TinygradBackend::column(held(&values));
+    assert!(!first.is_lent() && !first.is_on_device() && first.is_in_host_memory());
+    let began = kernels.device_lent();
+    assert!(hashed(&first).to_cpu() == leaves::<SimdBackend>(&held(&values)));
+    assert_eq!(first.is_lent(), lends());
+    drop(first);
+    assert_eq!(
+        kernels.device_lent().2,
+        began.2,
+        "a column dropped is given back"
+    );
+
+    // A column a driver reads on the device is lent, once, and none of it
+    // is sent; on a card it is sent, each time.
+    let values = column(&mut rng, len);
+    let mut ours = TinygradBackend::column(held(&values));
+    let mut theirs = held(&values);
+    let (lent, sent) = (kernels.device_lent(), kernels.device_traffic().1);
+    for time in 1..=2u64 {
+        assert!(hashed(&ours).to_cpu() == leaves::<SimdBackend>(&theirs));
+        let sent = kernels.device_traffic().1 - sent;
+        if lends() {
+            assert!(ours.is_lent() && !ours.is_on_device());
+            assert_eq!(
+                kernels.device_lent(),
+                (lent.0 + 1, lent.1 + bytes, lent.2 + 1)
+            );
+            assert!(sent < bytes / 8, "{sent} bytes sent of a column lent");
+        } else {
+            assert!(!ours.is_lent());
+            assert_eq!(kernels.device_lent(), (0, 0, 0));
+            assert!(
+                sent >= time * bytes,
+                "{sent} bytes sent of a column of {bytes}"
+            );
+        }
+    }
+    // The host reads it where it is, lent or not.
+    assert!(words(&ours) == words(&theirs));
+    assert_eq!(ours.is_lent(), lends());
+
+    // The host writes it: given back first. And the device then reads what
+    // was written, the column lent again.
+    let written = BaseField::from_u32_unchecked(123_456_789);
+    ours.set(77, written);
+    theirs.set(77, written);
+    assert!(!ours.is_lent());
+    assert_eq!(kernels.device_lent().2, lent.2);
+    assert!(hashed(&ours).to_cpu() == leaves::<SimdBackend>(&theirs));
+    assert_eq!(ours.is_lent(), lends());
+    // A whole column written, by an operation that is the host's.
+    <TinygradBackend as ColumnOps<BaseField>>::bit_reverse_column(&mut ours);
+    <SimdBackend as ColumnOps<BaseField>>::bit_reverse_column(&mut theirs);
+    assert!(!ours.is_lent());
+    assert!(hashed(&ours).to_cpu() == leaves::<SimdBackend>(&theirs));
+    assert_eq!(ours.is_lent(), lends());
+    let made = kernels.device_lent().0;
+    assert_eq!(made, if lends() { lent.0 + 3 } else { 0 });
+
+    // Taken for good: given back, and the values are the host's.
+    let taken: BaseColumn = ours.into();
+    assert_eq!(kernels.device_lent().2, lent.2);
+    assert!(words(&taken) == words(&theirs));
+    drop(taken);
+
+    // A column under the least is not lent on either.
+    let small = column(&mut rng, len / 2);
+    let ours = TinygradBackend::column(held(&small));
+    assert!(hashed(&ours).to_cpu() == leaves::<SimdBackend>(&held(&small)));
+    assert!(!ours.is_lent());
+    assert_eq!(kernels.device_lent().0, made);
+
+    // Many columns made, lent and dropped: the device has what it had.
+    for round in 0..3 {
+        let many: Vec<_> = (0..12)
+            .map(|_| TinygradBackend::column(held(&column(&mut rng, len))))
+            .collect();
+        for one in &many {
+            assert_eq!(hashed(one).len(), len);
+        }
+        let (now_made, _, now) = kernels.device_lent();
+        if lends() {
+            assert!(many.iter().all(|one| one.is_lent()));
+            assert_eq!((now_made, now), (made + 12 * (round + 1), lent.2 + 12));
+        }
+        drop(many);
+        assert_eq!(kernels.device_lent().2, lent.2, "round {round}");
+    }
+
+    // A column that an operation takes, and drops with the kernels it
+    // launched still to read it: given back when they have run, and what
+    // they made is the SIMD backend's.
+    if evaluated_there(&kernels, log_size) {
+        let values = column(&mut rng, len);
+        let twiddles_ours = twiddles::<TinygradBackend>(log_size);
+        let twiddles_theirs = twiddles::<SimdBackend>(log_size);
+        let before = kernels.device_lent();
+        let ours = CircleEvaluation::new(domain(log_size), TinygradBackend::column(held(&values)));
+        let theirs = CircleEvaluation::new(domain(log_size), held(&values));
+        let ours = TinygradBackend::interpolate(ours, &twiddles_ours);
+        let after = kernels.device_lent();
+        assert_eq!(
+            after.2, before.2,
+            "dropped by the operation, and given back"
+        );
+        assert_eq!(after.0 - before.0, u64::from(lends()));
+        assert!(ours.coeffs.is_on_device());
+        let theirs = SimdBackend::interpolate(theirs, &twiddles_theirs);
+        assert!(words(&ours.coeffs) == words(&theirs.coeffs));
+    } else {
+        eprintln!("{test}: the device has no FFT of 2^{log_size}: the last part is not run");
+    }
+}
+
 #[test]
 fn a_column_on_the_device_is_read_copied_and_taken_as_the_simd_backends() {
     let test = "a_column_on_the_device_is_read_copied_and_taken_as_the_simd_backends";
@@ -680,6 +849,21 @@ fn there_alone(column: &SecureColumnByCoords<TinygradBackend>) -> bool {
     columns.all(|one| one.is_on_device() && !one.is_in_host_memory())
 }
 
+/// What the device was sent and what it gave back for each purpose, by the
+/// purpose's name, since `before` was read: the purposes of anything.
+fn copied_since(
+    kernels: &KernelPack,
+    before: &[(&'static str, u64, u64)],
+) -> Vec<(&'static str, u64, u64)> {
+    kernels
+        .device_traffic_by_purpose()
+        .iter()
+        .zip(before)
+        .map(|(now, then)| (now.0, now.1 - then.1, now.2 - then.2))
+        .filter(|row| row.1 + row.2 > 0)
+        .collect()
+}
+
 #[test]
 fn a_points_weights_made_on_the_device_are_the_simd_backends_and_columns_are_summed_there() {
     let test =
@@ -701,8 +885,35 @@ fn a_points_weights_made_on_the_device_are_the_simd_backends_and_columns_are_sum
             let at = point(index + u128::from(log_size));
             let mut theirs = SimdBackend::barycentric_weights(coset, at);
             let before = (counted(&kernels), kernels.device_traffic().2);
+            let by_purpose = kernels.device_traffic_by_purpose();
+            let written = kernels.device_written().0;
             let mut ours = TinygradBackend::barycentric_weights(coset, at);
             let after = (counted(&kernels), kernels.device_traffic().2);
+            // The weights are one column of four values a row: written in
+            // host memory where the device's memory is the host's.
+            assert_eq!(
+                kernels.device_written().0 - written,
+                u64::from(on_device && made_in_host(4 * rows)),
+                "2^{log_size}"
+            );
+            // What was sent for them is counted as theirs: their
+            // constants, and the domain's points, which stay on the device
+            // for the next point.
+            let copied = copied_since(&kernels, &by_purpose);
+            let theirs_alone = ["a point's weights", "a host's column sent to stay"];
+            assert!(
+                copied.iter().all(|row| theirs_alone.contains(&row.0)),
+                "2^{log_size}: {copied:?}"
+            );
+            // The domain's points are sent to stay for its first point,
+            // and never where they are lent: the device reads them in host
+            // memory, and writes the weights there too.
+            let stays = copied.iter().any(|row| row.0 == theirs_alone[1]);
+            if made_in_host(rows) {
+                assert!(!stays, "2^{log_size}: {copied:?}");
+            } else if on_device && index == 3 {
+                assert!(stays, "2^{log_size}: {copied:?}");
+            }
             assert_eq!(ours.was_made_on_device(), on_device, "2^{log_size}");
             assert_eq!(ours.len(), rows);
             // Made there from the domain's points, which were sent: nothing
@@ -721,8 +932,20 @@ fn a_points_weights_made_on_the_device_are_the_simd_backends_and_columns_are_sum
             let column_ours = extended::<TinygradBackend>(&values, log_size - 1);
             let there = column_ours.values.is_on_device();
             let before = (counted(&kernels), kernels.device_traffic());
+            let by_purpose = kernels.device_traffic_by_purpose();
             let got = TinygradBackend::barycentric_eval_at_point(&column_ours, &ours);
             let after = (counted(&kernels), kernels.device_traffic());
+            if on_device {
+                // The sum's copies are counted as the sum's, and they are
+                // all the copies there were.
+                let sent = after.1 .1 - before.1 .1;
+                let fetched = after.1 .2 - before.1 .2;
+                assert_eq!(
+                    copied_since(&kernels, &by_purpose),
+                    vec![("a column times weights", sent, fetched)],
+                    "2^{log_size}"
+                );
+            }
             assert_eq!(got, want, "2^{log_size}");
             if on_device {
                 made_there += 1;
@@ -736,7 +959,11 @@ fn a_points_weights_made_on_the_device_are_the_simd_backends_and_columns_are_sum
                     assert!(back <= rows as u64 / 4, "2^{log_size}: {back} bytes");
                 }
                 assert_eq!(column_ours.values.is_on_device(), there);
-                assert_eq!(column_ours.values.is_in_host_memory(), !there);
+                // In one place or the other, or in host memory where the
+                // device wrote it, which is both.
+                let both = column_ours.values.is_made_in_host();
+                assert_eq!(both, there && made_in_host(rows));
+                assert_eq!(column_ours.values.is_in_host_memory(), !there || both);
                 if there {
                     // Nor was the column sent: it was read where it is.
                     assert!(after.1 .1 - before.1 .1 < 4 * rows as u64);
@@ -1278,6 +1505,203 @@ fn a_tables_lookup_columns_are_made_on_the_device_and_the_last_alone_is_fetched(
         (on_device(&first), on_device(&second)),
         (0, second.len() - 4)
     );
+}
+
+/// Where the device's memory is the host's, the columns an operation
+/// leaves on the device are written in host memory: the host reads them
+/// where they lie, with nothing fetched, and they are the device's to read
+/// there until the host writes or takes them. Nothing is held twice.
+#[test]
+fn what_the_device_makes_is_written_in_host_memory_where_that_is_the_devices() {
+    let test = "what_the_device_makes_is_written_in_host_memory_where_that_is_the_devices";
+    let Some((kernels, _alone)) = device(test) else {
+        return;
+    };
+    let mut rng = Lcg(955);
+    // The fewest rows of a column that is written in host memory.
+    let log_size = 16;
+    let rows = 1usize << log_size;
+    if !kernels.device_fractions(rows) {
+        eprintln!("{test}: the device makes no lookup columns of 2^{log_size} rows: not run");
+        return;
+    }
+    let in_host = made_in_host(rows);
+    assert_eq!(in_host, lends());
+    // Five entries: two columns of two and one of one, twelve coordinates.
+    let entries: Vec<Entry> = (0..5)
+        .map(|kind| Entry {
+            num: match kind % 3 {
+                0 => Num::One,
+                1 => Num::Col(held(&column(&mut rng, rows))),
+                _ => Num::NegCol(held(&column(&mut rng, rows))),
+            },
+            values: (0..1 + kind % 3)
+                .map(|slot| match (slot + kind) % 4 {
+                    0 => Val::Const(BaseField::from_u32_unchecked(rng.element())),
+                    _ => Val::Col(held(&column(&mut rng, rows))),
+                })
+                .collect(),
+        })
+        .collect();
+    let relation = Bus::draw(&mut Blake2sChannel::default());
+    let (want, want_sum) = SimdBackend::lookup_columns(log_size, &entries, &relation, 1);
+    let of_one = 4 * rows as u64;
+    // What the device has been lent and not given back, when nothing of
+    // the test's is alive.
+    let idle = kernels.device_lent().2;
+    let hashed = |column: &Col<TinygradBackend, BaseField>| leaves::<TinygradBackend>(column);
+
+    // With room for every column and with none: a column in host memory
+    // takes none, and is not moved out.
+    for room in [1usize << 30, 0] {
+        let _room = Memory::of(&kernels, room);
+        let before = (counted(&kernels), kernels.device_traffic());
+        let (lent, written) = (kernels.device_lent(), kernels.device_written());
+        let by_purpose = kernels.device_traffic_by_purpose();
+        let (mut made, sum) = TinygradBackend::lookup_columns(log_size, &entries, &relation, 4);
+        let after = (counted(&kernels), kernels.device_traffic());
+        let but_hashes = fetched_but_hashes(&kernels);
+        assert_eq!(sum, want_sum);
+        assert_eq!(made.len(), 12);
+        let (others, last) = made.split_at(made.len() - 4);
+        // The last column was summed down its rows by the CPU's kernels,
+        // which write it: it is the host's alone, whoever made it.
+        assert!(last.iter().all(|one| {
+            let one = &one.values;
+            one.is_in_host_memory() && !one.is_on_device() && !one.is_made_in_host()
+        }));
+        let wrote = kernels.device_written();
+        if in_host {
+            // Each of the twelve was written in host memory, once.
+            assert_eq!(
+                (wrote.0 - written.0, wrote.1 - written.1),
+                (12, 12 * of_one)
+            );
+            // The eight the host has not written are in both places, which
+            // are one.
+            assert!(others.iter().all(|one| {
+                let one = &one.values;
+                one.is_made_in_host() && one.is_on_device() && one.is_in_host_memory()
+            }));
+            // Nothing was fetched: no column, and no byte for anything.
+            assert_eq!(after.0.fetched, before.0.fetched);
+            assert_eq!(after.1 .2, before.1 .2, "bytes fetched");
+            assert!(copied_since(&kernels, &by_purpose)
+                .iter()
+                .all(|row| row.2 == 0));
+            // They take none of the device's memory, are on no list, and
+            // none was moved out, with room or without. The last column's
+            // four were given back when the host took them to write.
+            assert_eq!(
+                (after.0.columns, after.0.bytes, after.0.moved_out),
+                (before.0.columns, before.0.bytes, before.0.moved_out),
+                "with room for {room}"
+            );
+            assert_eq!(after.0.kept - before.0.kept, 12);
+            assert_eq!(kernels.device_lent().2, lent.2 + 8, "with room for {room}");
+        } else {
+            // On a card nothing is: the columns are the card's, or were
+            // moved out of it.
+            assert_eq!(wrote, (0, 0));
+            assert!(others.iter().all(|one| !one.values.is_made_in_host()));
+            assert_eq!(others.iter().all(|one| one.values.is_on_device()), room > 0);
+        }
+        // The values are the SIMD backend's: read by the host with the
+        // kernels that wrote them launched a moment ago.
+        for (index, (ours, theirs)) in made.iter().zip(&want).enumerate() {
+            assert!(
+                words(&ours.values) == words(&theirs.values),
+                "column {index}, with room for {room}"
+            );
+        }
+        if !in_host {
+            continue;
+        }
+        // Read by the host, a column is where it was: nothing was fetched
+        // for the reading, and the device reads it there still.
+        let read = (counted(&kernels), kernels.device_traffic());
+        assert_eq!((read.0.fetched, read.1 .2), (after.0.fetched, after.1 .2));
+        assert!(made[..8]
+            .iter()
+            .all(|one| one.values.is_made_in_host() && one.values.is_on_device()));
+        let lent_now = kernels.device_lent();
+        assert_eq!(lent_now.2, lent.2 + 8);
+        let sent = kernels.device_traffic().1;
+        assert!(hashed(&made[0].values).to_cpu() == leaves::<SimdBackend>(&want[0].values));
+        let sent = kernels.device_traffic().1 - sent;
+        assert!(
+            sent < of_one / 8,
+            "{sent} bytes sent of a column in host memory"
+        );
+        assert_eq!(kernels.device_lent(), lent_now, "lent again, to be read");
+
+        // One value is read in host memory: no kernel is launched for it,
+        // and nothing is fetched.
+        let asked = (counted(&kernels), kernels.device_traffic());
+        for at in [0, 5, rows - 1] {
+            assert_eq!(made[1].values.at(at), want[1].values.at(at));
+        }
+        let answered = (counted(&kernels), kernels.device_traffic());
+        assert_eq!(answered.1, asked.1, "launched, sent or fetched for a value");
+        assert_eq!(answered.0.read, asked.0.read);
+
+        // The host writes one: the memory is taken from the device, which
+        // has given it back, and nothing is copied. The device then reads
+        // what was written, the column lent as any column of the host's.
+        let mut theirs = want[2].values.clone();
+        let was = made[2].values.host().as_slice().as_ptr();
+        let written = BaseField::from_u32_unchecked(123_456_789);
+        made[2].values.set(77, written);
+        theirs.set(77, written);
+        let ours = &made[2].values;
+        assert!(!ours.is_made_in_host() && !ours.is_on_device() && ours.is_in_host_memory());
+        assert_eq!(
+            ours.host().as_slice().as_ptr(),
+            was,
+            "copied, to be written"
+        );
+        assert_eq!(kernels.device_lent().2, lent.2 + 7);
+        assert!(words(ours) == words(&theirs));
+        assert!(hashed(ours).to_cpu() == leaves::<SimdBackend>(&theirs));
+        assert!(ours.is_lent());
+        assert_eq!(kernels.device_lent().2, lent.2 + 8);
+        assert_eq!(
+            fetched_but_hashes(&kernels),
+            but_hashes,
+            "fetched, and no hash"
+        );
+
+        // Taken for good: the same memory, and no longer the device's.
+        let one = made.remove(3).values;
+        let was = one.host().as_slice().as_ptr();
+        let taken: BaseColumn = one.into();
+        assert_eq!(taken.as_slice().as_ptr(), was, "copied, to be taken");
+        assert_eq!(kernels.device_lent().2, lent.2 + 7);
+        assert!(words(&taken) == words(&want[3].values));
+        drop(taken);
+
+        // The rest dropped, the device is given back all of it by whoever
+        // takes it next, and has what it had.
+        drop(made);
+        let left = counted(&kernels);
+        assert_eq!(
+            (left.columns, left.bytes),
+            (before.0.columns, before.0.bytes)
+        );
+        assert_eq!(kernels.device_lent().2, idle, "with room for {room}");
+    }
+
+    // Many made and dropped unread, the kernels that write them still to
+    // run: each buffer is given back, and then its memory freed.
+    if in_host {
+        for round in 0..4 {
+            let (made, _) = TinygradBackend::lookup_columns(log_size, &entries, &relation, 4);
+            assert_eq!(kernels.device_lent().2, idle + 8, "round {round}");
+            drop(made);
+            counted(&kernels);
+            assert_eq!(kernels.device_lent().2, idle, "round {round}");
+        }
+    }
 }
 
 #[test]

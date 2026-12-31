@@ -3339,6 +3339,345 @@ Built on 2026-12-30. The figures are in `docs/METAL_LOADER.md`.
 - **Where things are**: `~/.cache/tinystark/mut13/mutate_metal3.py` (the alterations, run
   with a copy's directory and the Python to use), `~/.cache/tinystark/metal/step3/`.
 
+## A loader for Metal, step 4, the Metal loader
+
+Built on 2026-12-30. The figures are in `docs/METAL_LOADER.md`.
+
+- **The Mac's login shell is zsh, and zsh does not split a variable into words.** A command
+  sent over SSH as `env $M cargo test`, with the device's four variables in `M`, set one
+  variable to the whole of it and named no device. Every test of a device then said "not
+  run" and passed, and the first report of this step's loader passing was of nothing. What
+  runs on the Mac goes through `bash` now (`~/.cache/tinystark/metal/mac-run.sh`). **A test
+  that says "not run" and passes is not evidence**: look for the words.
+- **Type-checking for the Mac here needs more than the toolchain's component.** `blake3`,
+  which the proof library uses, compiles C for the target, and this machine has no C
+  compiler that targets macOS. `cargo check` links nothing, so a script that stands in for
+  that compiler and writes an empty object is enough
+  (`~/.cache/tinystark/metal/cross/stub-cc`, named by `CC_aarch64_apple_darwin`). It can
+  check and lint. It cannot build.
+- **A struct of three words comes back from `objc_msgSend` as from any function** on
+  Apple silicon, which is why the loader is for Apple silicon alone: on an Intel Mac it is
+  another function.
+- **A kernel that is dropped takes the device.** A test that held the device and dropped a
+  kernel it had loaded stopped for ever. The prover's kernels are a pack's and are dropped
+  with it, outside any hold on the device; a test must do the same.
+- **A test of "no memory" must not ask for a buffer.** A buffer that is refused moves
+  columns out to make room, and the tests beside it have columns there: the first version
+  of the test made another test fail. It asks the loader's own taking of memory now.
+- **A count of what the device was asked is the process's.** Three tests read it before and
+  after their own work, and another test's launch between made one fail on the Mac, two
+  runs in six. They take the device alone now, behind a lock every test of the file holds
+  for reading. On a card the same race is there and was not seen.
+- **The suite is slow through Metal**: 21 minutes for every Rust test where a card takes
+  four. The suite's proofs are of tables of 32 rows, and each wait on the GPU is a few
+  tenths of a millisecond whatever the kernels did: a sample of the running tests showed
+  them in `waitUntilCompleted`. A real proof's launches are of 2^16 rows and more.
+- **The Mac's timings moved by a third between hours.** The CPU's kernels took 10 to 11
+  seconds for DeiT-Tiny at step 1 and 7.3 to 7.5 at step 4, the same binary's work. A
+  comparison is good within one run of the script and not across them.
+- **After the proof that swapped, the Mac kept 5 GB in swap** for the rest of the session.
+  The later timings were taken with that so.
+- **The plan's default budget, half of what Metal recommends, swapped.** An eighth is what
+  was measured to be quickest, on one machine and one model.
+- **The wrong-kernel test on a Mac** cannot alter a library as the card's test alters PTX,
+  which is text. It has the compiler handed the kernel's source with a constant one less,
+  and it must take the renderer after the kept kernels are cleared: clearing makes a new
+  renderer, and the first version altered one that was no longer used.
+- **Where things are.** On the Mac: `~/code/tinystark-work/step4-final.sh` and
+  `step4-matrix2.sh`, their logs in `logs/step4c`, `deit/prove4.sh` and `deit/out4`,
+  `mut4` (the alterations' copy). Here: `~/.cache/tinystark/metal/step4-matrix.sh` and
+  `step4/`, `sync-mac.sh`, `mac-run.sh`, `~/.cache/tinystark/mut13/mutate_metal4.py` and
+  `mutate_metal4_cuda.py`.
+
+## A loader for Metal, step 5, the design
+
+Drafted on 2026-12-30 as `docs/METAL_ONE_MEMORY.md`. Nothing built.
+
+- **A pack with records taken out is still a pack.** The manifest's hash is of the file of
+  images, not of the manifest, so the FFT's records were deleted from a copy of DeiT-Tiny's
+  Metal manifest by hand and the prover took it. That is how the FFT was put back on the
+  processor with no code changed: `~/code/tinystark-work/packs/deit-nofft` on the Mac.
+- **Metal wrapped what its documentation rules out**: a pointer 64 bytes into a page, and
+  memory from `posix_memalign`. Nothing was launched on either. Not relied on.
+- **tinygrad's Metal bindings have no wrapping of host memory** at the pin: its allocator's
+  "external pointer" is a buffer of Metal's already. The probe calls
+  `newBufferWithBytesNoCopy:length:options:deallocator:` itself, through tinygrad's
+  `objc.msg`.
+- **The proof library's column is a vector**, and that is the design's one hard point.
+  Metal's memory cannot be a vector's by the rules of how a vector is made, and the system
+  allocator's memory cannot be Metal's by Apple's. An allocator that maps large allocations
+  satisfies both. The backend has one borrowed vector already (`Lent`), of memory that is
+  the allocator's.
+- **With the FFT on the processor no column is in the device's own order.** That order is
+  for polynomials of more than 2^16 coefficients, which the device's FFT makes and reads.
+- **The probe** is `~/.cache/tinystark/metal/nocopy.py` here, run on the Mac.
+
+## A loader for Metal, step 5.2, where the copies come from
+
+Built on 2026-12-30. The table is in `docs/METAL_ONE_MEMORY.md`.
+
+- **The purpose is the session's, not the thread's.** A driver's threads launch kernels,
+  and a purpose kept for the thread that began the work would not be theirs. Where the
+  device is taken is where it is said: `session_for`. `session()` is for what copies
+  nothing, and a copy made through it is counted with no purpose said, which a test holds
+  to none.
+- **One purpose is said inside another**: a column moved out to make room, by whoever needed
+  the room. The session is told for that fetch and told back.
+- **With no room on the device a column the host would read is moved out first**, so the
+  same bytes are counted under one purpose or the other by the device's room. The test of
+  the lookup columns says which it must be from the budget.
+- **A host's column sent to stay** is where a domain's points go for a point's weights, and
+  a table's columns in the tests of constraints: small on a real proof, 0.03 GB.
+- **The Mac's whole suite through Metal took 7 minutes this time**, where it took 21 at
+  step 4. The same tests and pack. Not looked into; the machine was three hours quieter.
+- **Where things are**: `~/.cache/tinystark/metal/step52-matrix.sh` and `step52/`,
+  `~/.cache/tinystark/deit/ab-step52.sh` and `ab52/`, `~/.cache/tinystark/mut13/mutate_metal52.py`
+  (takes the device and its pack from the environment, and kills a test that does not end
+  with all it started). The harness's `main.rs` prints the table; its copy on the Mac is
+  the same file.
+
+## A loader for Metal, step 5.3, the allocator
+
+Built on 2026-12-30. The timings are in `docs/METAL_ONE_MEMORY.md`.
+
+- **The tinygrad backend is quicker with the allocator, which was not expected.** The
+  design feared a cost on the processor's paths. The SIMD backend has one, a tenth of a
+  second in 7.7. The CPU's kernels gain about a second and a proof through Metal two, the
+  copies to the GPU's buffers taking half the time. Why was not measured: what changed is
+  that a column of 256 kB and more is at a page, in pages of its own.
+- **Tests are of allocators of their own**, not of the process's. An allocator is a value
+  with its counts in it, and the process's is one of them. So a test's counts are its own
+  whatever the other tests of the binary allocate, and the same tests run on Linux, where
+  the allocator is not installed.
+- **"Given back" is asked of the system**: `msync` refuses pages that are not mapped.
+  Another thread may map the same pages the moment they are free, so the test tries eight
+  times and needs one.
+- **A copy that reads past a block is caught by a hole.** A block made shorter where it is
+  leaves unmapped pages past it, too few for the block it then grows into: a copy by the
+  new length faults there. Without that test the alteration passed, the old block's
+  neighbours being mapped.
+- **Two things no test can tell apart**, and they were left: a small block growing into a
+  small one through the general path, not the system's `realloc`, which is the same result
+  more slowly; and giving back no pages when a block is made shorter within its pages,
+  which is a system call that does nothing.
+- **Some alterations end the tests' process and fail no assertion**: a block freed to the
+  wrong allocator, the first pages of a block unmapped, a copy to nowhere or past a block.
+  A run that dies is a run that fails, and it is said here because it names no test.
+- **One alteration died on Linux and passed on the Mac**: a block leaving a mapping for a
+  small one, copied by its old length. That writes half a megabyte past a block of the
+  system allocator's, which glibc noticed and macOS did not. So the allocator takes the
+  allocator for what is small as a parameter, the system's by default, and a test gives it
+  one whose every block ends at a page that may not be touched. The copy then stops the
+  test on either system. A catch by luck was a miss waiting for another machine.
+- **The iMac sleeps at night with a run going.** One timing run took 150 seconds of clock
+  for a proof of 7.7: the power log has "Maintenance Sleep" for 144 seconds in the middle
+  of it. `caffeinate -i` does not hold that off when no one is at the machine;
+  `caffeinate -s -i` did. That run is not in the table.
+- **A grown block is copied**: 1,800 of them a proof, 1.1 GB. The system's allocator may
+  grow a block where it is or remap it. Not looked at: by the memory's speed it is a tenth of
+  a second at most, which is an estimate.
+- **Where things are**: `~/.cache/tinystark/mut13/mutate_metal53.py` (one stage, the
+  allocator's tests; says DIED where the process ended); on the Mac `deit/prove53.sh`,
+  `deit/out53/`, `step53.sh`, `logs/step53/`, and the harness of before as
+  `profile/target/release/profile-before-metal53`.
+
+## A loader for Metal, step 5.4, lending
+
+Built on 2026-12-31. The figures are in `docs/METAL_ONE_MEMORY.md`.
+
+- **No driver was changed for a column that is lent.** The design had a driver ask the
+  loader to lend each column it read. A column the host has, lent, is told to a driver as
+  a column on the device, which every driver already reads where it lies. So the lending
+  is in the column (`backend/column.rs`) and the drivers are as they were. Four places
+  take a device column's address, and each reads it: checked, and the loader now refuses a
+  kernel, a copy, a fill or a send that would write a lent buffer.
+- **One driver takes values that are no column of the backend's**: the lookup columns',
+  which is given the trace's columns as slices. It lends them for the length of its call
+  (`Lending`, in `kernels/opening.rs`). The borrow of the values outlives the lending, so
+  the compiler holds that nothing writes them meanwhile; that it is given back is its
+  being dropped, which is why it is never forgotten.
+- **A lent column is given back by taking the GPU**, since giving back waits for kernels.
+  The columns that stay on the GPU are given back later, by whoever takes the GPU next,
+  because a thread that holds the GPU may drop one. A lent column cannot wait like that:
+  its memory is freed the moment after. So it must not be dropped by a thread that holds
+  the GPU. None is: a column of the backend's is dropped by the backend, which never holds
+  the GPU. A thread that did would have waited for itself for ever; the loader now refuses
+  it with words.
+- **What stands between a kernel and freed memory is the order two fields are dropped
+  in**: what was lent, then the memory. Nothing in a test can see that order. So giving
+  back asks the system whether the memory is still mapped, and refuses if it is not: with
+  the fields the other way round every lent column that is dropped fails there.
+- **Metal takes more than its documentation says**: a buffer of bytes that are not whole
+  pages, and of a pointer that is at no page. The loader passes whole pages from a page,
+  and a test asks the buffer its length, since nothing else would show a length that was
+  not.
+- **That a buffer given back is no longer Metal's** is asked of the Objective-C runtime: a
+  weak reference to it is nothing once it is gone. Counting what the loader holds would
+  not show a buffer that was only forgotten.
+- **A wrapper for each column, all at once, was not a problem on this Mac**: 2,890 lent in
+  a proof, 10.6 GB of host memory. What Metal does with more than the machine has was not
+  tried.
+- **The 3080 is not changed, and two runs said it was.** Of three rounds, two were 0.15 s
+  slower after. Six more, the two builds in turn, and of the nine: 6.21 to 6.35 before and
+  6.23 to 6.48 after, the middle ones 6.28 and 6.25. Three rounds are too few on any
+  machine.
+- **A proof on the Linux machine's CPU kernels sometimes ends late**, by 0.2 to 0.6 s,
+  after the library's `prove` has returned: in dropping what the proof held, its columns.
+  Its own steps take the same either way. 7 runs of 35 with the build of before and 16 of
+  35 with this one; never on the SIMD backend, in 16. Not explained. A guess, not looked
+  into: unmapping 9 GB costs more while other threads of the process are still awake, and
+  whether they are is a matter of a few milliseconds. Nothing of this step runs when a
+  column is freed there. To look at: time the drop itself, and pin it to a thread count.
+- **Two things no test tells apart**: a card's loader asked whether it lends where the
+  answer is known to be no, which only saves taking the card; and, in the lookup driver,
+  room made for the columns before the entries' columns are sent or after.
+- **Where things are**: `~/.cache/tinystark/mut13/mutate_metal54.py` (run on the Mac: five
+  stages, HUNG where the tests did not end); `~/.cache/tinystark/metal/step54-matrix.sh`
+  and `step54/`; `~/.cache/tinystark/deit/ab-step54.sh` and `ab54/`; on the Mac
+  `step54.sh`, `step54-mut.sh COPY SLICE`, the copies `mut4` and `mut5`, `deit/prove54.sh`
+  and the harness of before as `profile-before-metal54`.
+
+## A loader for Metal, step 5.5, results in host memory
+
+Built on 2026-12-31. The figures are in `docs/METAL_ONE_MEMORY.md`.
+
+- **The memory is a column's from the first.** The design had a result written into host
+  memory "lent for writing". What is lent is a new column of the host's, made before the
+  kernels are launched. The buffer that is its memory keeps the column until the result is
+  kept, and the kept column owns it from then on (`kernels/resident.rs`). The host reads it
+  by reference where it lies. It is moved into the backend's column only when the host
+  writes or takes it, and the buffer is given back first.
+- **A column in host memory that the device still reads is held as a device column**, not
+  as a lent one. So a driver reads it as it read a column on the device, the backend's
+  check of whether weights are on the device is as it was, and no driver or backend path
+  changed for reading. What changed for a driver is one call: where it takes the buffer.
+- **Dropping one needs no care about who drops it.** A lent column of step 5.4 is given
+  back by the thread that drops it, which must not hold the GPU. This one goes, with its
+  memory, to whoever takes the GPU next, as a column in the GPU's own memory does, and the
+  memory is freed after the buffer by the loader. The refusal of memory freed before its
+  buffer is given back is what a mistake there meets.
+- **The compiler holds one rule.** A column cannot be taken from the device while a driver
+  holds where it is: taking consumes the column, and what a driver holds borrows it. A
+  test of mine that did both did not build.
+- **Sealing is what lets the host read without asking again.** Once a column is kept
+  nothing writes it through the GPU, so the host waits once, for the kernels launched
+  before the seal, and reads from then on with no lock taken.
+- **Room is made where a buffer is taken**, not by each driver before it begins. Each
+  driver had a line that made room for the four columns it would keep. It is now in the
+  one place a column's buffer comes from, which counts what the call has taken and not yet
+  kept. A driver has one thing to get right where it had two, and on a Mac the room is
+  made only for a column that takes any.
+- **Two drivers made room and no test said so**: FRI's quotient and a table's constraint
+  sums. Found by altering each driver in turn on the 3080. Both made room before and do
+  now. Each has a test now.
+- **Not done, and why**: the FFT's coefficients are kept in an order that is not the
+  host's for more than 2^16 of them, so their bytes are not the host's bytes, and a Mac's
+  pack has no FFT. A tree's hashes and the parts of a sum are no columns: each is fetched
+  into memory the host already has, and writing them there directly is the same change
+  again, for 0.95 GB a proof.
+- **Memory at its most did not fall.** 13.4 GB through Metal before and after, against
+  12.5 on the SIMD backend. The columns the GPU held in its own memory were 0.9 GB at the
+  most and are now the host's: moved, not saved. Where the other 0.9 GB above the SIMD
+  backend is was not measured. The loader keeps the buffers of a launch for the next of
+  the same size, up to a gigabyte, which is the first place to look.
+- **The iMac's timings were noisier than the day before.** In the first five rounds a
+  proof through Metal took 6.9 to 9.5 seconds with either prover, while the SIMD backend
+  stayed between 7.6 and 8.1. What else the machine was doing was not looked at. Eight
+  more rounds of Metal alone were taken after the alterations: the first two with the
+  machine still busy from them, and in each of the other six this prover was the quicker,
+  6.61 to 6.99 seconds against 7.33 to 7.57. The half second is believed on those six,
+  not on the five.
+- **A unit test of mine was wrong for a card with no room**, and the first run of that
+  stage here failed on it: it counted the device's columns before taking a buffer, and
+  taking one makes room. The count is read after now, and the stage was run again whole:
+  616 pass.
+- **A mistake of mine**: I copied a corrected test to the iMac while its matrix was on its
+  last stages, having read the Linux machine's "done" as the iMac's. The stage that was
+  running had built its tests already. The unit tests of the changed file were run again
+  in a debug build afterwards, and pass.
+- **Not altered**: that taking a column from the device waits for its kernels before the
+  buffer is given back. Giving back waits too, so removing the first wait changes only
+  who hears of a kernel that failed, and no test can make a kernel fail.
+- **Where things are**: `~/.cache/tinystark/mut13/mutate_metal55.py` (six stages; `MUT_DEVICE`
+  names the device, and `step55-mut-linux.sh` runs the card's fourteen here);
+  `~/.cache/tinystark/metal/step55-matrix.sh` and `step55/`;
+  `~/.cache/tinystark/deit/ab-step55.sh` and `ab55/`; on the Mac `step55.sh`,
+  `step55-mut.sh COPY SLICE`, `deit/prove55.sh` and the harness of before as
+  `profile-before-metal55`.
+
+## A loader for Metal, step 5.6, what a Mac gains
+
+Measured on 2026-12-31. The figures are in `docs/METAL_ONE_MEMORY.md`.
+
+- **Taking turns was meant to cancel a machine's drift, and on this Mac it hides the
+  answer.** A proof on every core changes what the next proof through Metal takes, so the
+  ways are not independent. Both were measured: in turn, which is what the tool does, and
+  each way in a row after the machine was left alone. A timing of Metal on this Mac means
+  nothing without what came before it.
+- **Every puzzle in the earlier steps' Mac timings is this.** "The first proof after a
+  build is slow", rounds that were slow for no reason, timings that "move by a quarter":
+  a proof through Metal from an idle machine takes 11.6 seconds and after all-core work
+  7.3 to 8.0, and the steps' rounds were a mix of those.
+- **Which part moves was read from the harness's own lines**, with nothing new built: the
+  proof library's span for the constraints, 1.5 to 4.6 seconds through Metal, 1.2 on the
+  CPU's kernels in every run of the day.
+- **Why the GPU is slow then is a guess.** `powermetrics` would say what clock the GPU
+  runs at and needs the owner's password. `pmset -g therm` recorded no warning.
+  `pmset -g thermlog` does not return: I ran it at the end of a command, it held the
+  command open, and I stopped it.
+- **The pack experiment edits a manifest and builds nothing.** A device's manifest lists
+  its kernels, and the prover does on the CPU's kernels what the list lacks, which a test
+  holds for every operation. So "what if the GPU did not do the constraints" is a pack
+  with those lines gone. My first script struck lines and left a comma before the closing
+  bracket where the constraints were last; the prover refused the three packs, rightly,
+  and the script compared a proof left over from the run before, which made a refused
+  run read "same". The second script writes the manifest as JSON and removes the proof
+  before each run.
+- **The lookup columns are worth nothing either way on this GPU**: 2.8 to 2.9 seconds for
+  that part of a proof with their kernels and without.
+- **The Metal pack the tool wrote has 177 kernels where the one used until now has 171**:
+  six more of the kernels that move a column to a neighbouring row, for sizes this model
+  does not use. The proofs are the same bytes.
+- **`run.sh` is run by a Mac's own bash, which is of 2007**: an empty array is unset to
+  it, and the system's `python3` is too old for the summary as it was written. Both are
+  allowed for.
+- **Where things are**: on the Mac `$W/card-run/tinystark-card-run` (the tar file
+  unpacked; `results/`, `results-heat/`, `results-rows/`, `results-packs2/`,
+  `results-packs3/`), `$W/step56.sh`, `step56-heat.sh`, `step56-rows.sh REST COUNT`,
+  `step56-packs.sh REST COUNT PACK...`, and `$W/logs/step56*.log`. The trial here was in
+  the session's scratch directory and is not kept.
+
+## A Metal pack with less in it
+
+Built on 2026-12-31, after step 5.6. The figures are in `docs/METAL_ONE_MEMORY.md`.
+
+- **One trial from idle was not enough, and I reported it as a finding.** At step 5.6 the
+  experiment's pack took 6.2 seconds for its first proof after five idle minutes, and I
+  told the owner it was not slow from idle. With the pack built, the first six proofs
+  from idle took 7.6 to 7.9; a third trial had three slow and eleven quick. Three trials,
+  three lengths of slow spell: none, three proofs and six. The decision does not turn on
+  it, since the new pack is never behind the old one's total, but the sentence was wrong
+  and the document says so.
+- **In the slow spell the GPU is slow at everything**: the trees take 2.1 seconds where
+  0.85, and the lookup columns' part 4.4 where 2.8, which is the extension waiting for
+  the kernels that write its columns. Then one proof is quick and all after it are. It
+  reads as a clock that is stepped up, and nothing here can read the clock.
+- **The slow spell is shorter with the old pack**, one proof, which gives the GPU four
+  times the launches. The new pack is still the quicker over any row measured.
+- **A whole pack is kept by what it was asked as**, and the list is not among that. A test
+  that changes the list between two packs got the first pack twice, and for a moment it
+  looked like a fault of step 5.1's in the writer. It was the test's: it clears that one
+  thing kept. In a program the list does not change.
+- **A test of the list for a card was written and taken out**: writing a card's kernels
+  needs NVRTC, which continuous integration has not. That a card's list is empty is
+  asserted, and its pack was compared byte for byte by hand.
+- **The test costs what it cost**, nine seconds here: every pack it asks for after the
+  first is made of kernels already written.
+- **Where things are**: `~/.cache/tinystark/mut13/mutate_metal56.py`, run in the copy
+  `mut13/py3` as step 5.1's was; on the Mac `$W/card-run2/tinystark-card-run` (the tar
+  file of the changed code; `results/`, `results-rows/`, `results-idle/`), `$W/step57.sh`,
+  `step57-rows.sh`, `step57-idle.sh REST COUNT`, and `$W/logs/step57/`.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),

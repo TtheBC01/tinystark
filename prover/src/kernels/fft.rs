@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::card;
 use super::resident::{self, CardColumn, Layout, Place, Placed};
+use super::traffic::For;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// The smallest column the kernels are for: 2^5 values, which is the
@@ -757,7 +758,10 @@ impl KernelPack {
     /// `2^log_size` coefficients, on a card: each of the smaller domains
     /// that the domain is made of is every layer launched, the last of them
     /// writing that domain's place. `coefficients` are in their natural
-    /// order. Returns the card's buffer that the evaluations are in.
+    /// order. Returns the card's buffer that the evaluations are in: one
+    /// for a column, if they are to be `kept` as one
+    /// ([`resident::column_buffer`]).
+    #[allow(clippy::too_many_arguments)]
     fn device_evaluate(
         &self,
         session: &mut card::Session<'_>,
@@ -766,6 +770,7 @@ impl KernelPack {
         line: &[&[u32]],
         log_size: u32,
         domain_log_size: u32,
+        kept: bool,
     ) -> Result<card::Buffer, String> {
         let n = 1usize << log_size;
         let twiddles = twiddles_on(sent, session, line)?;
@@ -773,7 +778,12 @@ impl KernelPack {
         // in turn, and the coefficients if they were sent.
         let mut held: Vec<card::Buffer> = Vec::with_capacity(4);
         let done = (|| -> Result<(), String> {
-            for words in [1usize << domain_log_size, n, n] {
+            held.push(if kept {
+                resident::column_buffer(session, 1 << domain_log_size, 0)?
+            } else {
+                session.buffer(1 << domain_log_size)?
+            });
+            for words in [n, n] {
                 held.push(session.buffer(words)?);
             }
             let read = match coefficients {
@@ -846,7 +856,7 @@ impl KernelPack {
         if log_size <= NATURAL_LOG_SIZE {
             touch(column.coefficients, threads);
         }
-        let session = &mut card::device()?.session()?;
+        let session = &mut card::device()?.session_for(For::Transform)?;
         let made = self.device_interpolate(
             session,
             &mut card.sent,
@@ -894,7 +904,7 @@ impl KernelPack {
         touch(column.evaluations, threads);
         let Card { sent, natural } = card;
         let natural = in_natural_order(column.coefficients, natural, log_size, threads);
-        let session = &mut card::device()?.session()?;
+        let session = &mut card::device()?.session_for(For::Transform)?;
         let made = self.device_evaluate(
             session,
             sent,
@@ -902,6 +912,7 @@ impl KernelPack {
             &column.line,
             log_size,
             domain_log_size,
+            false,
         )?;
         let fetched = session.fetch(&made, 0, column.evaluations);
         session.release(made);
@@ -949,7 +960,7 @@ impl KernelPack {
                     Read::Card(pinned.address())
                 }
             };
-            let session = &mut card.session()?;
+            let session = &mut card.session_for(For::Transform)?;
             resident::make_room(session, 4 * n)?;
             let buffer = self.device_interpolate(
                 session,
@@ -966,7 +977,7 @@ impl KernelPack {
         });
         shared.release();
         done?;
-        resident::settle(&mut card.session()?)?;
+        resident::settle(&mut card.session_for(For::Transform)?)?;
         card.failure()?;
         Ok(made)
     }
@@ -1016,8 +1027,7 @@ impl KernelPack {
                     Read::Card(pinned.address())
                 }
             };
-            let session = &mut card.session()?;
-            resident::make_room(session, 4 << domain_log_size)?;
+            let session = &mut card.session_for(For::Transform)?;
             let buffer = self.device_evaluate(
                 session,
                 sent,
@@ -1025,6 +1035,7 @@ impl KernelPack {
                 &column.line,
                 log_size,
                 domain_log_size,
+                true,
             )?;
             made.push(CardColumn::keep(session, buffer, Layout::Held));
             self.transformed[0].fetch_add(1 << domain_log_size, Ordering::Relaxed);
@@ -1034,7 +1045,7 @@ impl KernelPack {
         });
         shared.release();
         done?;
-        resident::settle(&mut card.session()?)?;
+        resident::settle(&mut card.session_for(For::Transform)?)?;
         card.failure()?;
         Ok(made)
     }

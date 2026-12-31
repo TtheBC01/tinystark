@@ -518,7 +518,8 @@ mod tinygrad {
     /// `2^log_size` points, in its bit-reversed order, by the SIMD
     /// backend's own walk of them: made once and shared by everything that
     /// is made from them, for as long as any of it is kept. With a device
-    /// they are sent to it once, and kept there too.
+    /// they are sent to it once, and kept there too, or lent to one whose
+    /// memory is the host's.
     fn domain_points(log_size: u32, kernels: &KernelPack) -> Arc<DomainPoints> {
         static KNOWN: Mutex<BTreeMap<u32, Weak<DomainPoints>>> = Mutex::new(BTreeMap::new());
         // Held while they are made: a second point's weights for the same
@@ -549,13 +550,13 @@ mod tinygrad {
                 });
             }
         });
+        // Lent where the device's memory is the host's, and else sent.
         let kept = |host: BaseColumn| match kernels.device() {
-            Some(_) => {
-                let card = kernels
-                    .keep_on_device(words_of(&host))
-                    .unwrap_or_else(|why| panic!("sending a domain's points to the device: {why}"));
-                DeviceColumn::in_both(host, card)
-            }
+            Some(_) => DeviceColumn::for_device(host, |words| {
+                kernels
+                    .keep_on_device(words)
+                    .unwrap_or_else(|why| panic!("sending a domain's points to the device: {why}"))
+            }),
             None => host.into(),
         };
         let points = Arc::new(DomainPoints {

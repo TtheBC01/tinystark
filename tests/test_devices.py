@@ -79,17 +79,8 @@ def test_a_device_is_named_or_left_out(prover_binary, tmp_path):
         with pytest.raises(ValueError, match="device must be one of"):
             kernels.write_pack(tmp_path / "pack", device=name)
     assert not (tmp_path / "pack").exists()
-    # Metal is a device a pack is written for, and not yet one a prover runs
-    # on: the prover has no loader for it (docs/METAL_LOADER.md).
-    assert "METAL" in kernels.DEVICES and "METAL" not in st.bridge.DEVICES
-    with pytest.raises(ValueError, match="device must be one of"):
-        st.Prover(prover_binary, backend="tinygrad", device="METAL")
-    with pytest.raises(ValueError, match="device must be one of"):
-        st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device="METAL")
-    with pytest.raises(ValueError, match="device must be one of"):
-        st.setup(st.export(a_model()[0], (9,)), tmp_path / "model", parameters="insecure-test",
-                 prover=st.Prover(prover_binary), backend="tinygrad", device="METAL")  # fmt: skip
-    assert not (tmp_path / "model" / "kernels").exists()
+    # The devices a prover is asked for are the ones a pack is written for.
+    assert st.bridge.DEVICES == kernels.DEVICES == ("CPU", "CUDA", "METAL")
     # A device is the tinygrad backend's alone.
     for name in (None, "simd"):
         with pytest.raises(ValueError, match="a device is the tinygrad backend's"):
@@ -97,17 +88,19 @@ def test_a_device_is_named_or_left_out(prover_binary, tmp_path):
         with pytest.raises(ValueError, match="a device is the tinygrad backend's"):
             st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend=name, device="CPU")
     # Named, it is the prover's environment's; left out, nothing is said.
-    prover = st.Prover(prover_binary, backend="tinygrad", kernels=tmp_path, device="CUDA")
-    assert prover.device == "CUDA" and prover._environment()["TINYSTARK_DEVICE"] == "CUDA"
-    assert "TINYSTARK_DEVICE_PACK" not in prover._environment()
+    for name in ("CUDA", "METAL"):
+        prover = st.Prover(prover_binary, backend="tinygrad", kernels=tmp_path, device=name)
+        assert prover.device == name and prover._environment()["TINYSTARK_DEVICE"] == name
+        assert "TINYSTARK_DEVICE_PACK" not in prover._environment()
     left_out = st.Prover(prover_binary, backend="tinygrad", kernels=tmp_path)
     assert left_out.device is None
     assert left_out._environment().get("TINYSTARK_DEVICE") == __import__("os").environ.get("TINYSTARK_DEVICE")
     # A model that was not set up for a device has no kernels for it.
     (tmp_path / "kernels").mkdir()
     (tmp_path / "kernels" / kernels.MANIFEST_FILE).write_text("{}")
-    with pytest.raises(st.ProverError, match="no kernels for the device CUDA"):
-        st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device="CUDA")
+    for name in ("CUDA", "METAL"):
+        with pytest.raises(st.ProverError, match=f"no kernels for the device {name}"):
+            st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device=name)
 
 
 WITHOUT_THE_TOOLKIT = """

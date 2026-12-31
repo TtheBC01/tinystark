@@ -24,6 +24,7 @@ use stwo::prover::backend::simd::blake2s::IV;
 use super::card;
 use super::resident::{CardWords, Layout, Place, Placed};
 use super::secure::MAX_DEVICE_LOG_ROWS;
+use super::traffic::For;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 // A hash is kept as its 32 bytes, and the kernels work on words: the two are
@@ -551,12 +552,12 @@ impl KernelPack {
             return Ok(States::Host(states));
         }
         let card = card::device()?;
-        let states = card.session()?.buffer(STATE_WORDS * rows)?;
+        let states = card.session_for(For::Hashing)?.buffer(STATE_WORDS * rows)?;
         let done = self
             .card_rows(rows, start, steps, states.at(0), threads)
             .and_then(|()| card.failure());
         if let Err(why) = done {
-            card.session()?.release(states);
+            card.session_for(For::Hashing)?.release(states);
             return Err(why);
         }
         Ok(States::Card(states))
@@ -646,7 +647,7 @@ impl KernelPack {
                         spare[0].as_ptr()
                     }
                     Start::CardStates(address, _, log_ratio) => {
-                        let session = card::device()?.session()?;
+                        let session = card::device()?.session_for(For::Hashing)?;
                         fetch_lifted(
                             &session,
                             *address,
@@ -677,7 +678,7 @@ impl KernelPack {
                             Word::Host(source) => inputs[1 + word] = source,
                             Word::Card(address, log_ratio) => {
                                 let into = &mut words[word * cap..][..block];
-                                let session = card::device()?.session()?;
+                                let session = card::device()?.session_for(For::Hashing)?;
                                 fetch_lifted(&session, address, 1, at, log_ratio, into, fetched)?;
                                 inputs[1 + word] = into.as_ptr();
                             }
@@ -847,7 +848,7 @@ impl KernelPack {
             // neither, before the first step of a new hash.
             let (mut state, mut which): (card::Address, Option<usize>) = match start {
                 Start::Initial => {
-                    let mut session = card.session()?;
+                    let mut session = card.session_for(For::Hashing)?;
                     let initial = session.constant(
                         "the state a hash starts from",
                         STATE_WORDS * block,
@@ -861,7 +862,7 @@ impl KernelPack {
                         let source = STATE_WORDS * lifted(at + row, *log_ratio);
                         into.copy_from_slice(&states[source..source + STATE_WORDS]);
                     }
-                    let mut session = card.session()?;
+                    let mut session = card.session_for(For::Hashing)?;
                     let into = taken(&mut held, &mut session, 0, STATE_WORDS * block)?;
                     // SAFETY: the vector has a block of states, and so has
                     // the buffer just taken.
@@ -869,7 +870,7 @@ impl KernelPack {
                     (into, Some(0))
                 }
                 Start::CardStates(address, _, log_ratio) => {
-                    let mut session = card.session()?;
+                    let mut session = card.session_for(For::Hashing)?;
                     let first = STATE_WORDS * lifted(at, *log_ratio);
                     if *log_ratio == 0 {
                         (address.further(first), None)
@@ -917,7 +918,7 @@ impl KernelPack {
                 // are sent meanwhile.
                 let Scratch { words, fetched, .. } = &mut *scratch;
                 let gathered = gather(&step.message, at, block, cap, words, lifted_here);
-                let mut session = card.session()?;
+                let mut session = card.session_for(For::Hashing)?;
                 let zeros = session.constant("zeros", block, || vec![0; block])?;
                 let mut message = [zeros; BLOCK_WORDS];
                 for (word, source) in gathered.into_iter().enumerate() {
@@ -977,7 +978,7 @@ impl KernelPack {
             Ok(())
         })();
         if held.iter().any(Option::is_some) {
-            let mut session = card.session()?;
+            let mut session = card.session_for(For::Hashing)?;
             for buffer in held.into_iter().flatten() {
                 session.release(buffer);
             }
@@ -1008,7 +1009,7 @@ impl KernelPack {
                 // `8 * rows` words with no padding, aligned for a word:
                 // see `words_of`.
                 unsafe { super::fft::touch_unwritten(into, STATE_WORDS * rows, threads) };
-                let mut session = card::device()?.session()?;
+                let mut session = card::device()?.session_for(For::Hashing)?;
                 // The copy alone is timed: what the kernels take to run is
                 // waited for first.
                 let fetched = session.wait().and_then(|()| {
@@ -1192,7 +1193,7 @@ impl KernelPack {
             };
             let next = self.run(1 << log_rows, &start, &steps, threads);
             if let Some(States::Card(before)) = states.take() {
-                card::device()?.session()?.release(before);
+                card::device()?.session_for(For::Hashing)?.release(before);
             }
             states = Some(next?);
             states_log = log_rows;
@@ -1218,7 +1219,7 @@ impl KernelPack {
                     self.hashes_of(States::Card(states), 1 << states_log, false, threads)?
                 }
                 Err(why) => {
-                    card::device()?.session()?.release(states);
+                    card::device()?.session_for(For::Hashing)?.release(states);
                     return Err(why);
                 }
             },
@@ -1278,7 +1279,7 @@ impl KernelPack {
             launches.push((at, lift));
             at += 1 << log_rows;
         }
-        let mut session = card::device()?.session()?;
+        let mut session = card::device()?.session_for(For::Hashing)?;
         let lifted_to = session.buffer(STATE_WORDS * leaves)?;
         let done = launches.into_iter().try_for_each(|(at, lift)| {
             let from = states.at(STATE_WORDS * lifted(at, log_ratio));
@@ -1349,7 +1350,7 @@ impl KernelPack {
     ) -> Result<card::Buffer, String> {
         self.compressions[1].fetch_add(rows as u64, Ordering::Relaxed);
         let card = card::device()?;
-        let mut session = card.session()?;
+        let mut session = card.session_for(For::Hashing)?;
         let mut held: Vec<card::Buffer> = Vec::with_capacity(2);
         let done = (|| -> Result<(), String> {
             held.push(session.buffer(STATE_WORDS * rows)?);

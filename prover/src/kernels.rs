@@ -62,23 +62,45 @@
 //! opened at a proof's queries by a few values read together:
 //! `docs/DEVICE_COLUMNS.md`. What is left to the CPU's kernels is a column
 //! too small for a launch, and the lookup argument's sums.
+//!
+//! **On a Mac the host's large allocations are mappings of their own**:
+//! `kernels/pages.rs` is the process's allocator there, so that a column in
+//! host memory is memory Metal can run a kernel on
+//! (`docs/METAL_ONE_MEMORY.md`). It is installed nowhere else. And a
+//! column there is lent to the GPU, not sent: the loader makes a buffer
+//! that is the column's memory, and a driver reads it as a column on the
+//! device. A card's memory is its own, and what it reads is sent. What the
+//! GPU makes to be kept as a column is written in host memory the same
+//! way, where the host reads it: nothing is fetched, and a column is in
+//! one place. A card's results are the card's, and are fetched.
 
 mod blake2s;
 mod constraints;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod cuda;
 mod fft;
 mod lookup;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
 mod opening;
+#[cfg(unix)]
+mod pages;
 mod resident;
 mod secure;
 mod sum;
+mod traffic;
 
 // The loader of the device this build has beyond the CPU. Everything else
 // here says `card`, and does not know which loader that is: a device's
 // memory, its copies, its launches and its addresses are the loader's, and
 // so are the name a pack calls the device by, the pack's directory and what
-// its kernels are compiled to. One build has one loader, picked here.
+// its kernels are compiled to. One build has one loader, picked here: the
+// GPU of an Apple-silicon Mac through Metal, and a CUDA card anywhere else.
+// A Mac has no CUDA driver and no other machine has Metal.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use cuda as card;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use metal as card;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -99,25 +121,33 @@ pub use fft::{
 };
 pub use lookup::{LookupEntry, LookupValue, Multiplicity, LOOKUP_ELEMENTS, LOOKUP_TUPLE};
 pub use opening::{DeviceQuotientTerm, WEIGHT_CONSTANTS};
+#[cfg(unix)]
+pub use pages::{host_mapped, Mapped, LARGE_BYTES};
 pub(crate) use resident::{words_of, words_of_mut};
 pub use resident::{
-    CardColumn, CardWords, DeviceColumns, Layout, Pinned, Place, Placed, DEVICE_MEMORY_VARIABLE,
+    CardColumn, CardWords, DeviceColumns, Layout, LentColumn, Pinned, Place, Placed,
+    DEVICE_MEMORY_VARIABLE,
 };
 pub use secure::{Fold, QuotientTerm, MIN_SECURE_LOG_ROWS, QUOTIENT_CONSTANTS};
 pub use sum::{MAX_INNER_PRODUCT_LOG_ROWS, MIN_INNER_PRODUCT_LOG_ROWS};
+pub use traffic::For;
 
 /// The pack format this prover reads.
 pub const FORMAT: &str = "tinystark-kernels/4";
 const MANIFEST_FILE: &str = "kernels.json";
-/// The device every pack is for, and the one other there is so far.
+/// The device every pack is for, and the others a prover may have a loader
+/// for: a CUDA card, and the GPU of an Apple-silicon Mac.
 pub const CPU: &str = "CPU";
 pub const CUDA: &str = "CUDA";
+pub const METAL: &str = "METAL";
 /// The device this build has a loader for beyond the CPU, by tinygrad's
-/// name for it; the directory of its pack, beside the CPU's; and what its
-/// kernels are in a pack, as the pack's manifest says it.
+/// name for it; the directory of its pack, beside the CPU's; what its
+/// kernels are in a pack, as the pack's manifest says it; and the file of
+/// the pack that Python writes them into.
 pub const DEVICE: &str = card::NAME;
 pub const DEVICE_DIRECTORY: &str = card::DIRECTORY;
 pub const DEVICE_LANGUAGE: &str = card::LANGUAGE;
+pub const DEVICE_IMAGE_FILE: &str = card::IMAGE_FILE;
 /// The environment variable that names the device to compute on, for a
 /// process that was not told another way: `CPU`, which is what it is when
 /// unset, or [`DEVICE`].
@@ -167,6 +197,10 @@ struct ManifestJson {
     /// for, as the compiler names it.
     #[serde(default)]
     arch: Option<String>,
+    /// For a Metal pack: the version of Metal's shading language its
+    /// kernels were compiled as, as tinygrad asks the compiler for it.
+    #[serde(default)]
+    language_version: Option<String>,
     tinygrad: String,
     source: SourceJson,
     kernels: Vec<KernelJson>,
@@ -285,6 +319,7 @@ mod loader {
         /// Opens a library of the system's by its name, which the loader
         /// looks for where the system keeps its libraries: for a device's
         /// driver, which is the machine's and not a pack's.
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         pub fn named(name: &str) -> Result<Self, String> {
             let plain = name
                 .bytes()
@@ -714,7 +749,11 @@ impl KernelPack {
         let read = Read::of(pack_dir, false)?;
         let manifest = &read.manifest;
         let tinygrad = manifest.tinygrad.clone();
-        if manifest.device != CPU || manifest.language != "C" || manifest.arch.is_some() {
+        if manifest.device != CPU
+            || manifest.language != "C"
+            || manifest.arch.is_some()
+            || manifest.language_version.is_some()
+        {
             return Err(format!(
                 "the kernels in {} are {} for the device {}; the pack a prover opens first is C \
                  for the CPU, and a device's is beside it",
@@ -945,7 +984,11 @@ impl KernelPack {
                 self.tinygrad
             ));
         }
-        let arch = card::Arch::of(manifest.arch.as_deref(), device_dir)?;
+        let arch = card::Arch::of(
+            manifest.arch.as_deref(),
+            manifest.language_version.as_deref(),
+            device_dir,
+        )?;
         let wanted = wanted_of(&manifest.kernels)?;
         let card = card::device()?;
         card.loads(&arch, device_dir)?;
@@ -959,6 +1002,17 @@ impl KernelPack {
                     "{name} does not say how it is launched or where its image is"
                 ));
             };
+            // Before the loader looks at the record: what it would say of a
+            // kernel's image is not what is wrong with a sum.
+            if matches!(
+                what,
+                Wanted::InnerProduct(_) | Wanted::SumRows(..) | Wanted::PrefixSum(..)
+            ) {
+                return Err(format!(
+                    "{name} is a sum the CPU's kernels make, which this prover has no \
+                     device's kernel for"
+                ));
+            }
             let sizes = record.arguments.iter().map(|argument| argument.size);
             let kernel = card::Kernel::new(name, &images, image, global, local, sizes.collect())?;
             match what {
@@ -1024,10 +1078,7 @@ impl KernelPack {
                     self.device_constraints.insert(structure, kernel);
                 }
                 Wanted::InnerProduct(_) | Wanted::SumRows(..) | Wanted::PrefixSum(..) => {
-                    return Err(format!(
-                        "{name} is a sum the CPU's kernels make, which this prover has no \
-                         device's kernel for"
-                    ));
+                    unreachable!("a sum was refused before its kernel was made")
                 }
             }
         }
@@ -1059,6 +1110,17 @@ impl KernelPack {
         match (&self.device, card::device()) {
             (Some(_), Ok(card)) => card.counts(),
             _ => (0, 0, 0),
+        }
+    }
+
+    /// The bytes this process has sent to the device and fetched from it,
+    /// by what for: a name, and the two counts. Their sums are the second
+    /// and third of [`KernelPack::device_traffic`]. Nothing before a
+    /// device's pack was attached.
+    pub fn device_traffic_by_purpose(&self) -> Vec<(&'static str, u64, u64)> {
+        match &self.device {
+            Some(_) => traffic::by_purpose(),
+            None => Vec::new(),
         }
     }
 

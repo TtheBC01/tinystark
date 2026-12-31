@@ -28,6 +28,7 @@ use super::card;
 use super::opening::{keep_four, spread, Held};
 use super::resident::{self, CardColumn, Layout, Placed};
 use super::secure::{copy_out, in_runs_of, order_of, Chain, Ordered, MAX_DEVICE_LOG_ROWS};
+use super::traffic::For;
 use super::{ArgumentJson, KernelJson, KernelPack, Shared, Wanted};
 
 /// The rows a constraint kernel for the CPU does in a call, as a power of
@@ -402,9 +403,8 @@ impl KernelPack {
             .collect();
         let before = accumulator.map(|column| column.place(Layout::Held));
         let card = card::device()?;
-        let session = &mut card.session()?;
+        let session = &mut card.session_for(For::Constraints)?;
         let mut held = Held::default();
-        resident::make_room(session, 4 * COORDINATES * rows)?;
         let mut there = Vec::with_capacity(places.len());
         for place in &places {
             there.push(held.there(session, place, rows)?);
@@ -413,7 +413,7 @@ impl KernelPack {
         let mut made = [0; COORDINATES];
         for ((before, sums_before), made) in before.iter().zip(&mut sums_before).zip(&mut made) {
             *sums_before = held.there(session, before, rows)?;
-            *made = held.take(session, rows)?;
+            *made = held.take_column(session, rows)?;
         }
         let at = |column: &dyn Placed| {
             let which = columns

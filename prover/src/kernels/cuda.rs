@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::loader::Library;
 use super::resident;
+use super::traffic::{self, For};
 
 /// The driver's library, by the name the system's loader finds it under.
 const DRIVER: &str = "libcuda.so.1";
@@ -36,6 +37,10 @@ const DRIVER: &str = "libcuda.so.1";
 /// launch's buffers are kept for the next launch of the same sizes, and
 /// freed when they are more than this.
 const SPARE_BYTES: usize = 1 << 30;
+/// What is left of a card's free memory for everything that is not a
+/// column: the buffers of a launch, those kept for the next launch, and a
+/// tree's hashes on their way to the host.
+const MARGIN_BYTES: usize = 2 << 30;
 
 type Status = c_int;
 type Context = *mut c_void;
@@ -51,6 +56,18 @@ pub(super) const NAME: &str = super::CUDA;
 pub(super) const DIRECTORY: &str = "cuda";
 /// What this device's kernels are in a pack, as its manifest says it.
 pub(super) const LANGUAGE: &str = "PTX";
+/// Whether memory of the host's is lent to this device: a card's memory is
+/// its own.
+pub(super) const LENDS: bool = false;
+
+/// Whether `words` values of the host's memory are enough to be lent:
+/// none is, to a card.
+pub(super) const fn lends(_words: usize) -> bool {
+    false
+}
+/// The file of a pack that holds them, one after another, as Python writes
+/// it: the manifest names it too.
+pub(super) const IMAGE_FILE: &str = "kernels.ptx";
 
 /// What a pack's kernels were compiled for, as its manifest's `arch` says
 /// it: for a card a compute capability, `sm_86` for 8.6.
@@ -58,8 +75,20 @@ pub(super) struct Arch(u32);
 
 impl Arch {
     /// What `arch` names. `pack` is where the pack is, for the words of a
-    /// refusal.
-    pub(super) fn of(arch: Option<&str>, pack: &Path) -> Result<Self, String> {
+    /// refusal. A card's kernels are in no version of a language that a
+    /// pack names: one that says `language_version` is another device's.
+    pub(super) fn of(
+        arch: Option<&str>,
+        language_version: Option<&str>,
+        pack: &Path,
+    ) -> Result<Self, String> {
+        if let Some(version) = language_version {
+            return Err(format!(
+                "{} says its kernels are {version} of a language, which a card's pack does not \
+                 say",
+                pack.display()
+            ));
+        }
         arch.and_then(|arch| arch.strip_prefix("sm_"))
             .and_then(|number| number.parse::<u32>().ok())
             .map(Self)
@@ -289,7 +318,7 @@ impl Device {
                 spare: BTreeMap::new(),
                 spare_bytes: 0,
                 constants: BTreeMap::new(),
-                columns: resident::Registry::new(free)?,
+                columns: resident::Registry::new(free.saturating_sub(MARGIN_BYTES))?,
             }),
             failure: Mutex::new(None),
             dropped: Mutex::new(Vec::new()),
@@ -333,6 +362,19 @@ impl Device {
         )
     }
 
+    /// How many times memory of the host's was lent to the card, its
+    /// bytes, and how many the card has still: never, and none. A card's
+    /// memory is its own.
+    pub(super) fn lent(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
+
+    /// How many times memory of the host's was lent to the card to be
+    /// written, and its bytes: never, and none.
+    pub(super) fn written(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// How long this process has spent in copies to the card, and in copies
     /// from it, in seconds. A copy from the card waits for the kernels
     /// launched before it: their running is in the second.
@@ -343,6 +385,12 @@ impl Device {
 
     /// The card to this thread alone, until what is returned is dropped.
     pub(super) fn session(&self) -> Result<Session<'_>, String> {
+        self.session_for(For::Other)
+    }
+
+    /// The same, for a purpose: what the session copies to the device and
+    /// from it is counted for it (`traffic.rs`).
+    pub(super) fn session_for(&self, purpose: For) -> Result<Session<'_>, String> {
         let state = self.state.lock().unwrap_or_else(|held| held.into_inner());
         // SAFETY: the context is this device's, which lives as long as the
         // process.
@@ -352,6 +400,7 @@ impl Device {
         let mut session = Session {
             device: self,
             state,
+            purpose: std::cell::Cell::new(purpose),
         };
         let dropped =
             std::mem::take(&mut *self.dropped.lock().unwrap_or_else(|held| held.into_inner()));
@@ -424,7 +473,7 @@ impl Device {
         last: bool,
     ) -> Result<(), String> {
         assert_eq!(inputs.len() + 1, kernel.sizes.len());
-        let mut session = self.session()?;
+        let mut session = self.session_for(For::Launch)?;
         let kept = chain.kept.take();
         let mut taken: Vec<Buffer> = Vec::with_capacity(kernel.sizes.len());
         let done = (|| {
@@ -498,6 +547,10 @@ impl Drop for Chain {
     }
 }
 
+/// What owns memory of the host's that a buffer is, on a device whose
+/// memory is the host's (`metal.rs`): a card's buffer never has one.
+pub(super) type Home = Box<dyn std::any::Any + Send + Sync>;
+
 /// Some of the card's memory: `words` values of 32 bits.
 pub(super) struct Buffer {
     address: Address,
@@ -520,17 +573,86 @@ impl Buffer {
     pub(super) fn bytes(&self) -> usize {
         4 * self.words.max(1)
     }
+
+    /// Whether the buffer is memory of the host's, lent: never, on a card.
+    pub(super) const fn is_lent(&self) -> bool {
+        false
+    }
+
+    /// Whether the buffer has what owns the host's memory that it is:
+    /// never, on a card.
+    pub(super) const fn has_home(&self) -> bool {
+        false
+    }
+
+    /// What owns the host's memory the buffer is: nothing, on a card.
+    pub(super) fn take_home(&mut self) -> Option<Home> {
+        None
+    }
+
+    /// Gives the buffer what owns the memory it is: a card's buffer is
+    /// never the host's memory, and is given none.
+    pub(super) fn give_home(&mut self, _home: Home) {
+        unreachable!("a card's buffer is not memory of the host's");
+    }
 }
 
 /// The card, held by one thread.
 pub(super) struct Session<'a> {
     device: &'a Device,
     state: MutexGuard<'a, State>,
+    /// What the copies made through this are counted for.
+    purpose: std::cell::Cell<For>,
 }
 
 impl Session<'_> {
+    /// Says what the copies made from here on are counted for, and gives
+    /// what they were counted for until now.
+    pub(super) fn doing(&self, purpose: For) -> For {
+        self.purpose.replace(purpose)
+    }
+
     fn check(&self, status: Status, doing: &str) -> Result<(), String> {
         self.device.driver.check(status, doing)
+    }
+
+    /// Memory of the host's as memory of the device's, with nothing
+    /// copied: a card has none to give, its memory being its own, and what
+    /// a kernel is to read is sent. The loader of a device whose memory is
+    /// the host's lends (`metal.rs`).
+    ///
+    /// # Safety
+    ///
+    /// Nothing is asked: nothing is read.
+    pub(super) unsafe fn lend(&mut self, _from: *const u32, _words: usize) -> Option<Buffer> {
+        None
+    }
+
+    /// Memory of the host's as memory of the device's for kernels to
+    /// write: a card has none, and `home`, which owns the memory, is given
+    /// back. What a card's kernels make is in the card's memory, and is
+    /// fetched.
+    ///
+    /// # Safety
+    ///
+    /// Nothing is asked: nothing is written.
+    pub(super) unsafe fn lend_to_write(
+        &mut self,
+        _into: *mut u32,
+        _words: usize,
+        home: Home,
+    ) -> Result<Buffer, Home> {
+        Err(home)
+    }
+
+    /// Says that what was to be written to a buffer of the host's memory
+    /// has been launched: a card has no such buffer, and nothing is done.
+    pub(super) fn seal(&mut self, _buffer: &Buffer) {}
+
+    /// Waits for the kernels that write a buffer of the host's memory: a
+    /// card has no such buffer, and a fetch from the card waits by itself.
+    pub(super) fn settle(&self, _buffer: &Buffer) -> Result<(), String> {
+        Ok(())
     }
 
     /// `words` values of the card's memory, with whatever a launch before
@@ -695,6 +817,7 @@ impl Session<'_> {
         self.device
             .sent
             .fetch_add(4 * words as u64, Ordering::Relaxed);
+        traffic::sent(self.purpose.get(), 4 * words as u64);
         self.check(status, "sending values to the card")
     }
 
@@ -753,6 +876,7 @@ impl Session<'_> {
         self.device
             .fetched
             .fetch_add(4 * words as u64, Ordering::Relaxed);
+        traffic::fetched(self.purpose.get(), 4 * words as u64);
         self.check(status, "fetching values from the card")
     }
 

@@ -1,8 +1,10 @@
 #!/bin/bash
-# Step 6 of docs/DEVICE_COLUMNS.md, on this machine: packs what a rented machine needs to time
-# SmolLM2's proofs on a card that holds them, into one tar file.
+# Packs what another machine needs to time a model's proofs on its device, into one tar file:
+# SmolLM2's on a rented card that holds them, step 6 of docs/DEVICE_COLUMNS.md, or a model
+# that is one directory, for the GPU of a Mac, step 5.6 of docs/METAL_ONE_MEMORY.md.
 #
 #   tools/card_run/pack.sh [OUT.tar]
+#   MODEL=... RUN=... PROOF=... STRUCTURES=... tools/card_run/pack.sh [OUT.tar]
 #
 # What goes in:
 #   src/      the repository as it stands here: every tracked file and every new one that is
@@ -18,16 +20,31 @@
 #   HARNESS   the harness's crate
 #   STRUCTURES  the model's constraint structures, as `tinystark-prover symbols` printed them
 #   SEGMENTS  the segments to take, by number; all of them unless given
+# Or, for a model that is not a chain, which is packed as a chain of one segment, 0:
+#   MODEL     the model's directory, with model.json. A kernel pack in it is left behind: a
+#             pack is written for the machine that runs
+#   RUN       a run's directory, with its witness
+#   PROOF     the proof of that run to hold every proof to, byte for byte
+#   STRUCTURES  as above, and there is no default for it
 set -eu
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=${1:-$PWD/tinystark-card-run.tar}
-CHAIN=${CHAIN:-$HOME/.cache/tinystark/smollm2/reply/chain2}
 HARNESS=${HARNESS:-$HOME/.cache/tinystark/profile}
-STRUCTURES=${STRUCTURES:-$HOME/.cache/tinystark/kernels/smollm2-structures.json}
-for needed in "$CHAIN/model/segments" "$CHAIN/run0/segments" "$HARNESS/src/main.rs" "$HARNESS/Cargo.lock" "$STRUCTURES"; do
+if [ -n "${MODEL:-}" ]; then
+  for given in RUN PROOF STRUCTURES; do
+    [ -n "${!given:-}" ] || { echo "MODEL is given: $given is needed too" >&2; exit 1; }
+  done
+  needs=("$MODEL/model.json" "$RUN" "$PROOF")
+  SEGMENTS=0
+else
+  CHAIN=${CHAIN:-$HOME/.cache/tinystark/smollm2/reply/chain2}
+  STRUCTURES=${STRUCTURES:-$HOME/.cache/tinystark/kernels/smollm2-structures.json}
+  needs=("$CHAIN/model/segments" "$CHAIN/run0/segments")
+fi
+for needed in "${needs[@]}" "$HARNESS/src/main.rs" "$HARNESS/Cargo.lock" "$STRUCTURES"; do
   [ -e "$needed" ] || { echo "missing: $needed" >&2; exit 1; }
 done
-SEGMENTS=${SEGMENTS:-$(ls "$CHAIN/model/segments")}
+[ -n "${MODEL:-}" ] || SEGMENTS=${SEGMENTS:-$(ls "$CHAIN/model/segments")}
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/card-run.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 B=$STAGE/tinystark-card-run
@@ -55,12 +72,21 @@ sed 's#path = "[^"]*"#path = "../src/prover"#' "$HARNESS/Cargo.toml" > "$B/harne
 grep -q 'path = "../src/prover"' "$B/harness/Cargo.toml" || { echo "the harness does not name the prover by a path" >&2; exit 1; }
 
 # The model, a run of it, and its constraints' structures.
-for segment in $SEGMENTS; do
-  for part in model run0; do
-    [ -d "$CHAIN/$part/segments/$segment" ] || { echo "no segment $segment in $CHAIN/$part" >&2; exit 1; }
-    cp -r "$CHAIN/$part/segments/$segment" "$B/data/$part/segments/"
+if [ -n "${MODEL:-}" ]; then
+  mkdir "$B/data/model/segments/0"
+  for part in "$MODEL"/*; do
+    [ "$(basename "$part")" = kernels ] || cp -r "$part" "$B/data/model/segments/0/"
   done
-done
+  cp -r "$RUN" "$B/data/run0/segments/0"
+  cp "$PROOF" "$B/data/run0/segments/0/proof.bin"
+else
+  for segment in $SEGMENTS; do
+    for part in model run0; do
+      [ -d "$CHAIN/$part/segments/$segment" ] || { echo "no segment $segment in $CHAIN/$part" >&2; exit 1; }
+      cp -r "$CHAIN/$part/segments/$segment" "$B/data/$part/segments/"
+    done
+  done
+fi
 cp "$STRUCTURES" "$B/data/structures.json"
 cp "$REPO/tools/card_run/run.sh" "$REPO/tools/card_run/summarize.py" "$B/"
 chmod +x "$B/run.sh"

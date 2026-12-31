@@ -12,6 +12,19 @@
 //!   and is let go before the host's is handed out.
 //! - [`DeviceColumn::into_host`] takes the column for good.
 //!
+//! Where a device's memory is the host's, a column in host memory is **lent**
+//! to it: the device's kernels read the column where it lies, and nothing is
+//! sent (`docs/METAL_ONE_MEMORY.md`). What was lent is given back, which
+//! waits for the kernels that read it, before the second and third doors
+//! hand the memory out and before the column's memory is freed.
+//!
+//! There, too, a column an operation left on the device **is in host
+//! memory**: the device's kernels wrote it where the host reads it. The
+//! first door fetches nothing: it waits, the first time, for the kernels
+//! that write the column. The second and third take the memory from the
+//! device, which is given back what it had of it first. Nothing is held
+//! twice.
+//!
 //! With no device a column is always in host memory, and these are the
 //! borrows they read as.
 //!
@@ -36,19 +49,30 @@ use stwo::core::vcs::blake2_hash::Blake2sHash;
 use stwo::prover::backend::simd::column::{BaseColumn, SecureColumn};
 use stwo::prover::backend::Column;
 
-use crate::kernels::{words_of, words_of_mut, CardColumn, CardWords, Layout, Place, Placed};
+use crate::kernels::{
+    words_of, words_of_mut, CardColumn, CardWords, Layout, LentColumn, Place, Placed,
+};
 use crate::util::threads::worker_threads;
 
 /// A column of the base field on the tinygrad backend.
 pub struct DeviceColumn {
     len: usize,
+    /// The column in host memory, lent to a device whose memory is the
+    /// host's: asked for when a driver first reads the column on the
+    /// device, and nothing where it cannot be lent. Before `host`, which
+    /// it is of: a column dropped gives back what it lent, and then frees
+    /// its memory.
+    lent: OnceLock<Option<LentColumn>>,
     /// The column in host memory, once it is there. A column that is
     /// nowhere yet was made to be written, and is given its memory when it
     /// is first asked for.
     host: OnceLock<BaseColumn>,
     /// The column on a device, if an operation left it there. It may have
     /// been moved out since, for want of room: then it is here still, and
-    /// gives the values up when the host asks.
+    /// gives the values up when the host asks. On a device whose memory is
+    /// the host's it may be in host memory there, written by the device's
+    /// kernels: then it is this that the host reads, and `host` has
+    /// nothing until the column is written or taken.
     card: Option<CardColumn>,
 }
 
@@ -57,25 +81,44 @@ impl DeviceColumn {
     pub(crate) fn on_device(card: CardColumn) -> Self {
         Self {
             len: card.words(),
+            lent: OnceLock::new(),
             host: OnceLock::new(),
             card: Some(card),
         }
     }
 
-    /// A column the host has, sent to a device and kept there too: for
-    /// values that many operations read on the device.
-    pub(crate) fn in_both(host: BaseColumn, card: CardColumn) -> Self {
-        assert_eq!(host.len(), card.words());
+    /// A column the host has, for many operations to read on a device:
+    /// lent, where the device's memory is the host's and takes it, and else
+    /// sent by `keep`, once, and kept there too.
+    pub(crate) fn for_device(host: BaseColumn, keep: impl FnOnce(&[u32]) -> CardColumn) -> Self {
+        let column = Self::from(host);
+        if column.lent().is_some() {
+            return column;
+        }
+        let card = keep(column.words());
+        assert_eq!(column.len, card.words());
         Self {
-            len: host.len(),
-            host: OnceLock::from(host),
             card: Some(card),
+            ..column
         }
     }
 
+    /// The column in host memory where a device's kernels wrote it, if
+    /// they did: read where it lies, once they have run.
+    fn made_in_host(&self) -> Option<&BaseColumn> {
+        self.card
+            .as_ref()?
+            .host_memory()
+            .unwrap_or_else(|why| panic!("reading a column the device made: {why}"))
+    }
+
     /// The column in host memory, as the SIMD backend holds one: fetched
-    /// from the device if it was there alone.
+    /// from the device if it was there alone, and read where it lies if the
+    /// device's kernels wrote it in host memory.
     pub fn host(&self) -> &BaseColumn {
+        if let Some(made) = self.made_in_host() {
+            return made;
+        }
         self.host.get_or_init(|| match &self.card {
             Some(card) => card
                 .to_host(worker_threads())
@@ -89,16 +132,46 @@ impl DeviceColumn {
     /// The column in host memory, to be written. The device's copy is let
     /// go first: what is written here is not there.
     pub fn host_mut(&mut self) -> &mut BaseColumn {
-        self.host();
-        self.card = None;
+        self.leave_device();
         self.host
             .get_mut()
             .expect("in host memory, by the line above")
     }
 
+    /// Makes the column the host's alone: in host memory, with no copy on
+    /// a device and nothing of it lent.
+    fn leave_device(&mut self) {
+        match self.card.take() {
+            // Written by the device in host memory: the memory is taken
+            // from the device, which waits for the kernels that read or
+            // write it.
+            Some(card) if card.is_in_host_memory() => {
+                let made = card
+                    .into_host_memory()
+                    .unwrap_or_else(|why| panic!("taking a column the device made: {why}"));
+                assert!(
+                    self.host.set(made).is_ok(),
+                    "a column is in host memory once"
+                );
+            }
+            card => {
+                self.card = card;
+                self.host();
+                self.card = None;
+            }
+        }
+        // What was lent is given back first, which waits for the kernels
+        // that read it: none reads what is written from here on.
+        self.lent.take();
+    }
+
     /// The column in host memory, and no longer the backend's.
-    pub fn into_host(self) -> BaseColumn {
-        self.host();
+    ///
+    /// What was lent of it is given back here, as for a column that is
+    /// written: the rest of the column is dropped before the memory is
+    /// returned, and whoever has it next may write it or free it.
+    pub fn into_host(mut self) -> BaseColumn {
+        self.leave_device();
         self.host
             .into_inner()
             .expect("in host memory, by the line above")
@@ -111,9 +184,41 @@ impl DeviceColumn {
             .is_some_and(|card| matches!(card.pin(), Ok(Some(_))))
     }
 
-    /// Whether the column is in host memory now.
+    /// Whether the column's host memory is lent to a device now.
+    pub fn is_lent(&self) -> bool {
+        matches!(self.lent.get(), Some(Some(_)))
+    }
+
+    /// The column in host memory as a device reads it there, if the
+    /// device's memory is the host's and the memory is what it takes: lent
+    /// the first time, and from then until the column is written, taken or
+    /// dropped.
+    fn lent(&self) -> Option<&LentColumn> {
+        self.lent
+            .get_or_init(|| {
+                let kernels = super::TinygradBackend::kernels()?;
+                // SAFETY: the words are the column's own. They are written
+                // through `host_mut` alone and freed by `into_host`'s
+                // caller or with the column, and each of those gives back
+                // what was lent first.
+                unsafe { kernels.lend_to_device(self.words()) }
+                    .unwrap_or_else(|why| panic!("lending a column to the device: {why}"))
+            })
+            .as_ref()
+    }
+
+    /// Whether the column is in host memory now: the host's own, or
+    /// written there by a device whose memory is the host's.
     pub fn is_in_host_memory(&self) -> bool {
-        self.host.get().is_some()
+        self.host.get().is_some() || self.is_made_in_host()
+    }
+
+    /// Whether the column is in host memory where a device's kernels wrote
+    /// it, and is the device's to read there still.
+    pub fn is_made_in_host(&self) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(CardColumn::is_in_host_memory)
     }
 
     /// The column's values as the words they are held in, with nothing
@@ -146,6 +251,18 @@ impl Placed for DeviceColumn {
                 }
             }
         }
+        // In host memory, then: lent, if the device takes it as the host
+        // holds it, and else sent by whoever reads it.
+        if layout.is(Layout::Held, self.len) {
+            if let Some(lent) = self.lent() {
+                let pinned = lent
+                    .pin()
+                    .unwrap_or_else(|why| panic!("reading a column lent to the device: {why}"));
+                if let Some(pinned) = pinned {
+                    return Place::Card(pinned);
+                }
+            }
+        }
         Place::Host(self.words())
     }
 }
@@ -156,6 +273,8 @@ impl std::fmt::Debug for DeviceColumn {
             .field("len", &self.len)
             .field("host", &self.host.get())
             .field("device", &self.card)
+            .field("made in host memory", &self.is_made_in_host())
+            .field("lent", &self.is_lent())
             .finish()
     }
 }
@@ -173,6 +292,7 @@ impl From<BaseColumn> for DeviceColumn {
     fn from(host: BaseColumn) -> Self {
         Self {
             len: host.len(),
+            lent: OnceLock::new(),
             host: OnceLock::from(host),
             card: None,
         }
@@ -198,6 +318,7 @@ impl Column<BaseField> for DeviceColumn {
     unsafe fn uninitialized(len: usize) -> Self {
         Self {
             len,
+            lent: OnceLock::new(),
             host: OnceLock::new(),
             card: None,
         }
@@ -220,7 +341,12 @@ impl Column<BaseField> for DeviceColumn {
     /// together, by the device's kernel for it, when it is asked for the
     /// first of them.
     fn at(&self, index: usize) -> BaseField {
-        if let (None, Some(card)) = (self.host.get(), &self.card) {
+        // One in host memory is read there, whoever wrote it.
+        let on_device_alone = match (self.host.get(), &self.card) {
+            (None, Some(card)) if !card.is_in_host_memory() => Some(card),
+            _ => None,
+        };
+        if let Some(card) = on_device_alone {
             if let Some(value) = read_on_device(card, self.len, index) {
                 // As the host holds it: whatever word the column has there.
                 return BaseField::from_u32_unchecked(value);
@@ -663,6 +789,21 @@ mod tests {
         (0..len as u32)
             .map(|i| BaseField::from_u32_unchecked(i.wrapping_mul(0x9e37_79b9) % 0x7fff_ffff))
             .collect()
+    }
+
+    #[test]
+    fn with_no_device_a_column_is_lent_to_nothing() {
+        crate::backend::TinygradBackend::use_test_kernels();
+        let kernels = crate::backend::TinygradBackend::kernels().unwrap();
+        if kernels.device().is_some() {
+            eprintln!("a device is named: not run");
+            return;
+        }
+        // Of the size that is lent where there is a device to lend to.
+        let column: DeviceColumn = values(1 << 16).into_iter().collect();
+        assert!(matches!(column.place(Layout::Held), Place::Host(_)));
+        assert!(!column.is_lent());
+        assert_eq!(kernels.device_lent(), (0, 0, 0));
     }
 
     #[test]

@@ -79,6 +79,12 @@ and read what the CPU's kernels are handed a block at a time:
 has the same for columns of any size, which is for tests and for measuring
 a card. The lookup argument's sums are the CPU's kernels' either way.
 
+A pack for Metal has by default the same less what the processor of a Mac
+does as quickly as its GPU or more so: the FFT, a model's constraints and a
+column at a point (:data:`DEVICE_LEFT_TO_THE_CPU`). The prover does with the
+CPU's kernels what a device's pack has no kernel for, on columns the GPU
+then reads where they lie.
+
     python -m tinystark kernels <pack dir> [--constraints <file>]
         [--device CUDA [--arch sm_86] [--min-log-rows N] [--max-log-size N]]
     python -m tinystark kernels <pack dir> --device METAL
@@ -139,6 +145,45 @@ NEIGHBOUR = "neighbour"
 PICK = "pick"
 BLAKE2S_COMPRESS_PAIRS = "blake2s_compress_pairs"
 LIFT = "lift"
+
+# What a device's pack leaves to the CPU's kernels where it is not asked for
+# everything: the operations the device was measured to be no quicker at
+# than the machine's processor (``docs/METAL_ONE_MEMORY.md``). For the GPU
+# of a Mac those are:
+#
+# - the FFT: a layer of it is as quick as memory is read and written, and an
+#   M4's processor does that several times quicker than its GPU is launched;
+# - a model's constraints, with the neighbouring rows they read: the CPU's
+#   kernels take 1.2 seconds over DeiT-Tiny's and the GPU 1.5 at its best
+#   and 4.6 from an idle machine;
+# - a column at a point: a point's weights, and the sum of a column times
+#   them in parts.
+#
+# What is left for it is the hashing of a tree, FRI's numerators, quotient
+# and folds, and the lookup argument's fractions. A card is quicker than its
+# processor at every operation it has kernels for.
+DEVICE_LEFT_TO_THE_CPU = {
+    CUDA: (),
+    METAL: (
+        EVALUATE_LAYER,
+        INTERPOLATE_LAYER,
+        SCALE,
+        CONSTRAINT,
+        NEIGHBOUR,
+        BARYCENTRIC_WEIGHTS,
+        INNER_PRODUCT_PARTS,
+    ),
+}
+
+
+def device_leaves_to_the_cpu(device: str, min_log_rows: int | None = None) -> tuple[str, ...]:
+    """The operations a pack for ``device`` has no kernels for, though the
+    device could have them: :data:`DEVICE_LEFT_TO_THE_CPU`. A pack asked for
+    everything from ``2^min_log_rows`` rows up, which is for tests and for
+    measuring a device, leaves nothing out."""
+    if device not in DEVICE_DIRECTORIES:
+        raise ValueError(f"a device's pack is for one of {tuple(DEVICE_DIRECTORIES)}")
+    return () if min_log_rows is not None else DEVICE_LEFT_TO_THE_CPU[device]
 BLAKE2S_COMPRESS = "blake2s_compress"
 
 # The format of a file of constraints' structures, which the prover writes
@@ -2087,7 +2132,10 @@ def render_device_pack(
 
     **Without** ``min_log_rows`` it has what reads a column where it lies
     on a device and leaves its result there, for columns of ``2^16`` values
-    and more: the FFT's layers for whole columns; for ``2^16`` and ``2^20``
+    and more, less the operations a device is no quicker at than the
+    processor (:func:`device_leaves_to_the_cpu`: for Metal the FFT, the
+    constraints with their neighbouring rows, and a column at a point). In
+    full: the FFT's layers for whole columns; for ``2^16`` and ``2^20``
     rows a launch, what hashes a tree (the compression, the hashing of a
     layer from the one below, and the lifts), a point's weights and the sum
     of a column times them, FRI's quotients and folds, and the lookup
@@ -2141,6 +2189,17 @@ def render_device_pack(
     # The rows a table's constraints are evaluated on are twice the table's,
     # and a table is of a size the FFT's kernels are for.
     neighbours = [size + 1 for size in fft]
+    # What this device's pack leaves to the CPU's kernels, which the prover
+    # does with them as it does anything a pack has no kernel for.
+    left = device_leaves_to_the_cpu(device, min_log_rows)
+    layers = [
+        render
+        for render, operation in (
+            (render_evaluate_layer, EVALUATE_LAYER),
+            (render_interpolate_layer, INTERPOLATE_LAYER),
+        )
+        if operation not in left
+    ]
     kernels = (
         [render_blake2s_compress(log_rows, **on) for log_rows in hashed]
         + [render_blake2s_compress_pairs(log_rows, **on) for log_rows in hashed]
@@ -2152,11 +2211,11 @@ def render_device_pack(
         ]
         + [
             render(log_size, layer, **on)
-            for render in (render_evaluate_layer, render_interpolate_layer)
+            for render in layers
             for log_size in fft
             for layer in range(log_size)
         ]
-        + [render_scale(log_size, **on) for log_size in fft]
+        + ([] if SCALE in left else [render_scale(log_size, **on) for log_size in fft])
         + [
             render_accumulate_numerators(log_rows, columns, **on)
             for log_rows in hashed
@@ -2164,13 +2223,14 @@ def render_device_pack(
         ]
         + [
             render(log_rows, **on)
-            for render in (
-                render_combine_quotients,
-                render_fold_line,
-                render_fold_circle_into_line,
-                render_barycentric_weights,
-                render_inner_product_parts,
+            for render, operation in (
+                (render_combine_quotients, COMBINE_QUOTIENTS),
+                (render_fold_line, FOLD_LINE),
+                (render_fold_circle_into_line, FOLD_CIRCLE_INTO_LINE),
+                (render_barycentric_weights, BARYCENTRIC_WEIGHTS),
+                (render_inner_product_parts, INNER_PRODUCT_PARTS),
             )
+            if operation not in left
             for log_rows in hashed
         ]
         + [
@@ -2180,11 +2240,14 @@ def render_device_pack(
         ]
         + [
             render_neighbour(log_rows, step, **on)
-            for log_rows in neighbours
+            for log_rows in ([] if NEIGHBOUR in left else neighbours)
             for step in NEIGHBOUR_STEPS
         ]
         + ([render_pick(**on)] if fft else [])
-        + [render_constraint(text, constraint_rows, **on) for text in by_name]
+        + [
+            render_constraint(text, constraint_rows, **on)
+            for text in ([] if CONSTRAINT in left else by_name)
+        ]
     )
     names = [kernel.function for kernel in kernels]
     assert len(set(names)) == len(names), "two kernels of one name"

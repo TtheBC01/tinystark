@@ -196,10 +196,10 @@ BACKEND_SIMD = "simd"
 BACKEND_TINYGRAD = "tinygrad"
 BACKENDS = (BACKEND_SIMD, BACKEND_TINYGRAD)
 # The devices the tinygrad backend's kernels can run on, by tinygrad's names
-# for them: those the prover has a loader for. A kernel pack can be written
-# for one more, Metal, which the prover does not load yet
-# (``tinystark.kernels.DEVICES``, ``docs/METAL_LOADER.md``).
-DEVICES = ("CPU", "CUDA")
+# for them: the CPU, a CUDA card, and the GPU of an Apple-silicon Mac. A
+# prover is built with a loader for one of the last two: the Mac's on
+# macOS, and a card's anywhere else. Asked for the other it says so.
+DEVICES = ("CPU", "CUDA", "METAL")
 # Where a model set up for the tinygrad backend keeps its kernel pack, in
 # its directory.
 KERNELS_DIR = "kernels"
@@ -258,10 +258,12 @@ class Prover:
     :func:`setup` with ``backend="tinygrad"`` writes one and names it.
 
     ``device`` names the device the tinygrad backend's kernels run on, by
-    tinygrad's name for it: ``"CPU"``, or ``"CUDA"`` for a card, whose
-    kernels are in the pack's ``cuda`` directory. Left out, it is the
-    prover's own choice: what ``TINYSTARK_DEVICE`` says, and the CPU when
-    that says nothing.
+    tinygrad's name for it: ``"CPU"``; ``"CUDA"`` for a card, whose kernels
+    are in the pack's ``cuda`` directory; or ``"METAL"`` for the GPU of an
+    Apple-silicon Mac, whose kernels are in the pack's ``metal`` directory
+    and whose prover is one built on macOS. Left out, it is the prover's own
+    choice: what ``TINYSTARK_DEVICE`` says, and the CPU when that says
+    nothing.
     """
 
     def __init__(
@@ -463,6 +465,13 @@ def setup(
     ``docs/DEVICE_COLUMNS.md``. ``TINYSTARK_DEVICE_MEMORY`` says how many
     bytes of the card they may take; when that is spent, the columns used
     longest ago are moved back to the prover's memory.
+
+    With ``"METAL"``, on a Mac, the kernels for its GPU are written into
+    ``model_dir/kernels/metal``, compiled by the compiler macOS has, and the
+    same columns stay on the GPU: ``docs/METAL_LOADER.md``. The GPU's memory
+    is the Mac's own, which the rest of the proof uses too, so there
+    ``TINYSTARK_DEVICE_MEMORY`` is how much of the machine's memory the
+    columns may take.
     """
     if matmul not in MATMUL_CHOICES:
         raise ValueError(f"matmul must be one of {MATMUL_CHOICES}, not {matmul!r}")

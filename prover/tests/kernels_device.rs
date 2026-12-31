@@ -34,17 +34,88 @@ use tinystark_prover::kernels::{
     CardColumn, Constraint, ConstraintValue, DeviceConstraint, DeviceConstraintValue,
     DeviceEvaluation, DeviceQuotientTerm, Evaluation, Fold, Interpolation, KernelPack, Layout,
     LookupEntry, LookupValue, Multiplicity, Place, Placed, QuotientTerm, DEVICE, DEVICE_DIRECTORY,
-    DEVICE_LANGUAGE, DEVICE_PACK_VARIABLE, DEVICE_VARIABLE, LOOKUP_ELEMENTS, QUOTIENT_CONSTANTS,
-    WEIGHT_CONSTANTS,
+    DEVICE_IMAGE_FILE, DEVICE_LANGUAGE, DEVICE_PACK_VARIABLE, DEVICE_VARIABLE, LARGE_BYTES,
+    LOOKUP_ELEMENTS, QUOTIENT_CONSTANTS, WEIGHT_CONSTANTS,
 };
 
 type Four = [Vec<u32>; 4];
+
+/// The device is the process's, and so is its count of what it was asked:
+/// the tests here run at once and share both. Every test holds this for
+/// reading while it runs, and one that counts takes it alone.
+static DEVICE_IN_USE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+thread_local! {
+    /// This test's hold on [`DEVICE_IN_USE`], given up when its thread ends.
+    static USING: std::cell::RefCell<Option<std::sync::RwLockReadGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// For a test that counts what the device was asked: the device to this
+/// test alone, once the tests that are using it are done, until what is
+/// returned is dropped.
+fn alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+    USING.with(|using| using.borrow_mut().take());
+    DEVICE_IN_USE
+        .write()
+        .unwrap_or_else(|failed| failed.into_inner())
+}
+
+/// What the device was sent and what it gave back for each purpose, by the
+/// purpose's name, since `before` was read: the purposes of anything.
+fn copied_since(
+    device: &KernelPack,
+    before: &[(&'static str, u64, u64)],
+) -> Vec<(&'static str, u64, u64)> {
+    let after = device.device_traffic_by_purpose();
+    assert_eq!(after.len(), before.len());
+    after
+        .iter()
+        .zip(before)
+        .map(|(now, then)| {
+            assert_eq!(now.0, then.0);
+            (now.0, now.1 - then.1, now.2 - then.2)
+        })
+        .filter(|row| row.1 + row.2 > 0)
+        .collect()
+}
+
+/// Holds that something was copied to the device or from it for each of
+/// `purposes` since `before` was read, and nothing for any purpose that is
+/// neither one of those nor one of `besides`: for a test that has the
+/// device alone.
+fn copied_for(
+    device: &KernelPack,
+    before: &[(&'static str, u64, u64)],
+    purposes: &[&str],
+    besides: &[&str],
+) {
+    let copied = copied_since(device, before);
+    for purpose in purposes {
+        assert!(
+            copied.iter().any(|row| row.0 == *purpose),
+            "nothing for {purpose}: {copied:?}"
+        );
+    }
+    for row in &copied {
+        assert!(
+            purposes.contains(&row.0) || besides.contains(&row.0),
+            "{row:?} of {copied:?}"
+        );
+    }
+}
 
 /// The pack with a device's kernels and the pack without, or nothing where
 /// the environment names no device.
 fn packs(test: &str) -> Option<(KernelPack, KernelPack)> {
     match std::env::var(DEVICE_VARIABLE) {
         Ok(device) if !device.trim().is_empty() && device != "CPU" => {
+            USING.with(|using| {
+                let held = DEVICE_IN_USE
+                    .read()
+                    .unwrap_or_else(|failed| failed.into_inner());
+                *using.borrow_mut() = Some(held);
+            });
             let on_device = pack();
             assert_eq!(on_device.device(), Some(device.as_str()));
             Some((on_device, cpu_pack()))
@@ -318,6 +389,7 @@ fn on_device(device: &KernelPack, rng: &mut Lcg, log_size: u32, count: usize) ->
     let made = device.evaluate_on_device(&asked, 4).unwrap();
     made.into_iter()
         .map(|there| {
+            in_its_place(&there);
             let here = there.to_host(4).unwrap();
             let here = here.as_slice().iter().map(|value| value.0).collect();
             OnDevice { there, here }
@@ -357,6 +429,7 @@ fn columns_on_a_device_are_hashed_there_as_the_cpu_hashes_them() {
     let Some((device, cpu)) = packs(test) else {
         return;
     };
+    let _alone = alone();
     // A device's pack as it is, and as one that lacks the lifts, the
     // hashing of a layer from the one below, both, or the compression: a
     // column on the device is then lifted here, a layer is sent, or the
@@ -403,8 +476,23 @@ fn columns_on_a_device_are_hashed_there_as_the_cpu_hashes_them() {
             values.extend(there.iter().map(|column| column.here.as_slice()));
 
             let before = device.device_traffic();
+            let by_purpose = device.device_traffic_by_purpose();
             let (ours, mut on) = device.blake2s_leaves_of(&placed, lifting, 16).unwrap();
-            let sent = device.device_traffic().1 - before.1;
+            let after = device.device_traffic();
+            let sent = after.1 - before.1;
+            // Every copy of it is counted as hashing's, and they are all of
+            // the copies there were.
+            let copied = copied_since(device, &by_purpose);
+            assert!(
+                copied.iter().all(|row| row.0 == "hashing a tree"),
+                "{name}: {copied:?}"
+            );
+            let (sent_for, fetched_for) = copied.first().map_or((0, 0), |row| (row.1, row.2));
+            assert_eq!(
+                (sent_for, fetched_for),
+                (sent, after.2 - before.2),
+                "{name}"
+            );
             let theirs = cpu.blake2s_leaves(&values, lifting, 16).unwrap();
             assert!(ours == theirs, "{name}: leaves of {sizes:?}");
             if name == "whole" {
@@ -446,9 +534,51 @@ fn kept(device: &KernelPack, rng: &mut Lcg, len: usize) -> OnDevice {
 /// The four coordinates a driver left on the device, fetched.
 fn fetched(made: [CardColumn; 4]) -> Four {
     made.map(|there| {
+        in_its_place(&there);
         let here = there.to_host(4).unwrap();
         here.as_slice().iter().map(|value| value.0).collect()
     })
+}
+
+/// Holds a column a device made to where it should be: written in the
+/// host's memory, where the device's memory is the host's and the column is
+/// large enough to be lent, and in the device's own anywhere else.
+fn in_its_place(there: &CardColumn) {
+    let in_host = DEVICE == "METAL" && 4 * there.words() >= LARGE_BYTES;
+    assert_eq!(
+        there.is_in_host_memory(),
+        in_host,
+        "a column of {} values",
+        there.words()
+    );
+}
+
+/// Holds a driver to making room for the four columns it keeps before it
+/// keeps them: `make` is its call, for columns of `rows` values. With room
+/// on the device for one call's columns more than it holds, and no more,
+/// two calls' are never there together: what was there goes for the
+/// second's. Columns written in the host's memory take none of the
+/// device's, and with them it holds what it held.
+fn room_is_made_before(
+    device: &KernelPack,
+    rows: usize,
+    what: &str,
+    make: &dyn Fn() -> [CardColumn; 4],
+) {
+    let was = device.device_columns().unwrap();
+    let one = 4 * 4 * rows;
+    device.set_device_memory(was.bytes + one).unwrap();
+    let both = (make(), make());
+    let after = device.device_columns().unwrap();
+    device.set_device_memory(was.budget).unwrap();
+    let in_host = DEVICE == "METAL" && 4 * rows >= LARGE_BYTES;
+    let most = was.bytes + if in_host { 0 } else { one };
+    assert!(
+        after.most <= most,
+        "{what} of {rows} rows: {} bytes on the device, with room for {most}",
+        after.most
+    );
+    drop(both);
 }
 
 /// Where row `index` of a column `2^log_ratio` times larger is in the
@@ -500,6 +630,8 @@ fn what_follows_a_commitment_is_the_cpus_from_columns_where_they_are() {
     let Some((device, cpu)) = packs(test) else {
         return;
     };
+    let _alone = alone();
+    let began = device.device_traffic_by_purpose();
     // The same pack without the device's lifts, as one written before a
     // device had them: a column is then lifted in the prover's memory.
     let without = device_without("opening-without-lifts", &["lift"]);
@@ -680,7 +812,26 @@ fn what_follows_a_commitment_is_the_cpus_from_columns_where_they_are() {
             .combine_quotients_on_device(&[], &x, &y, rows)
             .unwrap();
         assert!(fetched(made).iter().flatten().all(|value| *value == 0));
+        // Room is made for a quotient's columns before they are kept.
+        room_is_made_before(&device, rows, "a quotient", &|| {
+            device
+                .combine_quotients_on_device(&terms, &x, &y, rows)
+                .unwrap()
+        });
     }
+    // What it copied was counted for what it did.
+    copied_for(
+        &device,
+        &began,
+        &["FRI's quotients", "FRI's folds"],
+        &[
+            "a host's column sent to stay",
+            "a column the host read",
+            "a column moved out for room",
+            "a point's weights",
+            "a column times weights",
+        ],
+    );
 }
 
 #[test]
@@ -908,6 +1059,9 @@ fn a_devices_transforms_are_the_cpus() {
     let Some((device, cpu)) = packs("a_devices_transforms_are_the_cpus") else {
         return;
     };
+    let _alone = alone();
+    let began = device.device_traffic_by_purpose();
+    let written = device.device_written();
     let mut rng = Lcg(85);
     // Up to the size at which coefficients are kept in their natural order,
     // and past it.
@@ -980,6 +1134,11 @@ fn a_devices_transforms_are_the_cpus() {
             assert!(evaluated(&device, 3) == theirs);
         }
     }
+    // What it copied was counted for what it did.
+    copied_for(&device, &began, &["the FFT"], &[]);
+    // What is fetched as soon as it is made is made in the device's own
+    // memory, of any size: none of the host's is lent to be written for it.
+    assert_eq!(device.device_written(), written);
 }
 
 #[test]
@@ -987,12 +1146,14 @@ fn what_a_device_is_sent_and_gives_back_is_counted() {
     let Some((device, _)) = packs("what_a_device_is_sent_and_gives_back_is_counted") else {
         return;
     };
+    let _alone = alone();
     let mut rng = Lcg(86);
     let rows = 1usize << 16;
     let values = four(&mut rng, 2 * rows);
     let twiddles: Vec<u32> = rng.column(rows).iter().map(|t| 2 * t).collect();
     let mut folded = unwritten(rows);
     let before = device.device_traffic();
+    let by_purpose = device.device_traffic_by_purpose();
     device
         .fold(
             Fold::Line,
@@ -1004,10 +1165,29 @@ fn what_a_device_is_sent_and_gives_back_is_counted() {
         )
         .unwrap();
     let after = device.device_traffic();
-    // Other tests of this process use the card too: at least this much.
     assert!(after.0 > before.0);
     assert!(after.1 - before.1 >= 4 * (4 * 2 * rows + rows + 4) as u64);
     assert!(after.2 - before.2 >= 4 * (4 * rows) as u64);
+    // And by what for: values in the prover's memory, sent for a kernel
+    // and its result fetched. Nothing is counted for anything else, and
+    // what is counted is all there was.
+    assert_eq!(
+        copied_since(&device, &by_purpose),
+        vec![(
+            "a kernel with its values sent",
+            after.1 - before.1,
+            after.2 - before.2
+        )]
+    );
+    // Every purpose has its row, whether or not anything was copied for
+    // it, and the rows are all the copies this process has made.
+    let rows = device.device_traffic_by_purpose();
+    assert_eq!(rows.len(), 14);
+    let total = device.device_traffic();
+    assert_eq!(rows.iter().map(|row| row.1).sum::<u64>(), total.1);
+    assert_eq!(rows.iter().map(|row| row.2).sum::<u64>(), total.2);
+    let unsaid = rows.iter().find(|row| row.0 == "no purpose said").unwrap();
+    assert_eq!((unsaid.1, unsaid.2), (0, 0), "a copy with no purpose said");
 }
 
 #[test]
@@ -1227,6 +1407,8 @@ fn a_tables_constraints_on_a_device_are_the_cpus_from_columns_where_they_are() {
     let Some((device, cpu)) = packs(test) else {
         return;
     };
+    let _alone = alone();
+    let began = device.device_traffic_by_purpose();
     let Some((_, log_launch)) = device.device_constraint_kernels() else {
         eprintln!("{test}: not run, the device's pack has no constraints");
         return;
@@ -1239,8 +1421,14 @@ fn a_tables_constraints_on_a_device_are_the_cpus_from_columns_where_they_are() {
     };
     let mut rng = Lcg(92);
     // A table whose two cosets are two launches' rows, one of eight, and
-    // one of a single launch, whose rows are then of both cosets.
-    for table_log_size in [log_launch, log_launch + 2, log_launch - 1] {
+    // one of a single launch, whose rows are then of both cosets. And one
+    // of 2^16 rows at the least, whose sums are columns large enough to be
+    // written in the host's memory where that is the device's.
+    let mut sizes = vec![log_launch, log_launch + 2, log_launch - 1];
+    if log_launch + 2 < 15 {
+        sizes.push(15);
+    }
+    for table_log_size in sizes {
         let rows = 2usize << table_log_size;
         assert!(device.device_constraints(named(), [0], table_log_size, table_log_size + 1));
         // A pack has the kernels that move a column to a neighbouring row
@@ -1359,6 +1547,7 @@ fn a_tables_constraints_on_a_device_are_the_cpus_from_columns_where_they_are() {
         let first: Vec<OnDevice> = first
             .into_iter()
             .map(|there| {
+                in_its_place(&there);
                 let here = there.to_host(4).unwrap();
                 let here = here.as_slice().iter().map(|value| value.0).collect();
                 OnDevice { there, here }
@@ -1385,7 +1574,24 @@ fn a_tables_constraints_on_a_device_are_the_cpus_from_columns_where_they_are() {
             refused.contains("more rows than the table has"),
             "{refused}"
         );
+        // Room is made for a table's sums before they are kept.
+        let slices_of_start;
+        let from = placed!(start, slices_of_start);
+        room_is_made_before(&device, rows, "a table's sums", &|| {
+            device
+                .accumulate_constraints_on_device(&ours_given, table_log_size, from)
+                .unwrap()
+        });
     }
+    // What it copied was counted for what it did.
+    // The table's columns are sent to stay, and what they add up to is
+    // read.
+    copied_for(
+        &device,
+        &began,
+        &["a table's constraints", "a host's column sent to stay"],
+        &["a column the host read", "a column moved out for room"],
+    );
 }
 
 #[test]
@@ -1394,6 +1600,8 @@ fn a_tables_lookup_columns_made_on_a_device_are_the_cpus() {
     let Some((device, cpu)) = packs(test) else {
         return;
     };
+    let _alone = alone();
+    let began = device.device_traffic_by_purpose();
     let mut rng = Lcg(93);
     let elements: [u32; LOOKUP_ELEMENTS] = std::array::from_fn(|_| rng.element());
     // One launch's rows, and several launches', of two sizes of kernel.
@@ -1450,16 +1658,60 @@ fn a_tables_lookup_columns_made_on_a_device_are_the_cpus() {
             theirs.push(made);
         }
         let before = (device.device_tables(), device.lookup_rows());
+        let (lent, sent) = (device.device_lent(), device.device_traffic().1);
+        let written = device.device_written();
         let ours = device
             .lookup_columns_on_device(&pairs, &elements, rows)
             .unwrap();
+        // The nine columns the entries read. Where the device's memory is
+        // the host's they are lent for the call, each once, and nothing of
+        // them is sent; on a card, and under the least that is lent, they
+        // are sent. What was lent is given back by the call's end.
+        let (made, bytes, now) = device.device_lent();
+        let sent = device.device_traffic().1 - sent;
+        let of_columns = (9 * 4 * rows) as u64;
+        if DEVICE == "METAL" && 4 * rows >= LARGE_BYTES {
+            assert_eq!((made - lent.0, bytes - lent.1), (9, of_columns));
+            assert!(sent < of_columns / 9, "{sent} bytes sent at 2^{log_rows}");
+        } else {
+            assert_eq!((made, bytes), (lent.0, lent.1), "2^{log_rows} rows");
+            assert!(sent >= of_columns, "{sent} bytes sent at 2^{log_rows}");
+        }
+        // The columns it made, four coordinates each, are written in the
+        // host's memory where that is the device's, and are the device's
+        // to read there for as long as they are kept: memory lent to be
+        // written, and nothing else that the call was lent is.
+        let made_in_host = DEVICE == "METAL" && 4 * rows >= LARGE_BYTES;
+        let (count, bytes) = device.device_written();
+        let wrote = if made_in_host {
+            4 * pairs.len() as u64
+        } else {
+            0
+        };
+        assert_eq!(
+            (count - written.0, bytes - written.1),
+            (wrote, wrote * 4 * rows as u64),
+            "2^{log_rows} rows"
+        );
+        assert_eq!(
+            now,
+            lent.2 + wrote,
+            "what a call was lent, it has given back"
+        );
         assert_eq!(ours.len(), theirs.len());
         for (index, (ours, theirs)) in ours.into_iter().zip(&theirs).enumerate() {
+            assert!(ours
+                .iter()
+                .all(|one| one.is_in_host_memory() == made_in_host));
             assert!(
                 fetched(ours) == *theirs,
                 "column {index} of 2^{log_rows} rows"
             );
         }
+        // Dropped, the columns' memory is given back by whoever takes the
+        // device next.
+        device.device_columns().unwrap();
+        assert_eq!(device.device_lent().2, lent.2, "2^{log_rows} rows");
         let after = (device.device_tables(), device.lookup_rows());
         assert!(after.0 .1 > before.0 .1);
         assert_eq!(after.1 .0 - before.1 .0, (rows * entries.len()) as u64);
@@ -1473,6 +1725,33 @@ fn a_tables_lookup_columns_made_on_a_device_are_the_cpus() {
             .unwrap_err();
         assert!(refused.contains("is not of the"), "{refused}");
     }
+    // What it copied was counted for what it did.
+    // The columns are made there and read here to be held to the CPU's:
+    // fetched because the host read them, or, where the device has no room
+    // for a column, as soon as they were made.
+    let fetched = ["a column the host read", "a column moved out for room"];
+    copied_for(&device, &began, &["the lookup columns"], &fetched);
+    let whole = copied_since(&device, &began);
+    assert!(whole
+        .iter()
+        .any(|row| fetched.contains(&row.0) && row.2 > 0));
+    // Which of the two it was is the device's room: with none every
+    // column is moved out, and with a gigabyte and more these small ones
+    // stay until they are read.
+    let room = device.device_columns().unwrap().budget;
+    let by_name = |name: &str| whole.iter().any(|row| row.0 == name);
+    if room == 0 {
+        // But a column the device wrote in the host's memory is not moved
+        // out, having no room to give up: the test's larger ones, read as
+        // a card's are, by a copy.
+        let in_host = DEVICE == "METAL";
+        assert!(
+            by_name(fetched[1]) && by_name(fetched[0]) == in_host,
+            "{whole:?}"
+        );
+    } else if room >= 1 << 30 {
+        assert!(by_name(fetched[0]) && !by_name(fetched[1]), "{whole:?}");
+    }
 }
 
 #[test]
@@ -1481,6 +1760,7 @@ fn a_columns_rows_read_together_from_a_device_are_its_values() {
     let Some((device, _)) = packs(test) else {
         return;
     };
+    let _alone = alone();
     assert!(device.device_reads_rows());
     let mut rng = Lcg(94);
     let column = kept(&device, &mut rng, 1 << 14);
@@ -1500,8 +1780,12 @@ fn a_columns_rows_read_together_from_a_device_are_its_values() {
             .collect();
         assert!(column.there.read_before(5).is_none() || rows.contains(&5) || count == 0);
         let before = device.device_traffic();
+        let by_purpose = device.device_traffic_by_purpose();
         assert!(device.read_rows(&column.there, &rows).unwrap());
         let after = device.device_traffic();
+        let copied = copied_since(&device, &by_purpose);
+        let read = ("rows read for the host", 0, after.2 - before.2);
+        assert!(copied == vec![read] || (rows.is_empty() && copied.is_empty()));
         for row in rows.iter() {
             assert_eq!(column.there.read_before(*row), Some(column.here[*row]));
         }
@@ -1543,7 +1827,7 @@ fn changed_device(
         .join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let old = std::fs::read(device_pack().join("kernels.ptx")).unwrap();
+    let old = std::fs::read(device_pack().join(DEVICE_IMAGE_FILE)).unwrap();
     let hash = |bytes: &[u8]| -> String {
         Blake2sHasher::hash(bytes)
             .0
@@ -1557,7 +1841,7 @@ fn changed_device(
     if rehash {
         text = text.replace(&hash(&old), &hash(&new));
     }
-    std::fs::write(dir.join("kernels.ptx"), new).unwrap();
+    std::fs::write(dir.join(DEVICE_IMAGE_FILE), new).unwrap();
     std::fs::write(dir.join("kernels.json"), manifest(text)).unwrap();
     dir
 }
@@ -1642,34 +1926,6 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
             Box::new(replaced(&language, "\"language\": \"C\"")),
             "whose kernels are",
         ),
-        // What a pack was compiled for is the loader's to read: these three
-        // are a CUDA card's.
-        (
-            "no-arch",
-            Box::new(|text: String| {
-                let arch = text
-                    .lines()
-                    .find(|line| line.contains("\"arch\""))
-                    .unwrap()
-                    .to_owned();
-                text.replacen(&(arch + "\n"), "", 1)
-            }),
-            "does not say what card",
-        ),
-        (
-            "arch",
-            Box::new(|text: String| {
-                line_changed(&text, "\"arch\"", |_| " \"arch\": \"sm_999\",".into())
-            }),
-            "compute capability 999",
-        ),
-        (
-            "arch-name",
-            Box::new(|text: String| {
-                line_changed(&text, "\"arch\"", |_| " \"arch\": \"x86\",".into())
-            }),
-            "does not say what card",
-        ),
         (
             "tinygrad",
             Box::new(|text: String| {
@@ -1694,7 +1950,78 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
         assert!(refusal.contains(says), "{name}: {refusal}");
     }
 
-    // What a kernel's record says of its image and its launch.
+    // What a pack was compiled for is the loader's to read, in the loader's
+    // words: a card's compute capability, or the family of a Mac's GPU and
+    // the version of Metal's language.
+    let without = |field: &'static str| {
+        move |text: String| {
+            let line = text.lines().find(|line| line.contains(field)).unwrap();
+            text.replacen(&format!("{line}\n"), "", 1)
+        }
+    };
+    let with = |field: &'static str, value: &'static str| {
+        move |text: String| line_changed(&text, field, |_| format!(" {field}: \"{value}\","))
+    };
+    let cases: Vec<(&str, OfText, &str)> = if DEVICE == "METAL" {
+        let unsaid = "does not say what GPU";
+        let version = "what version of Metal's language";
+        vec![
+            ("no-arch", Box::new(without("\"arch\"")), unsaid),
+            ("arch-name", Box::new(with("\"arch\"", "sm_86")), unsaid),
+            ("arch-none", Box::new(with("\"arch\"", "Apple0")), unsaid),
+            // A family no GPU is of yet.
+            (
+                "arch",
+                Box::new(with("\"arch\"", "Apple99")),
+                "of the family Apple99",
+            ),
+            (
+                "no-language-version",
+                Box::new(without("\"language_version\"")),
+                version,
+            ),
+            (
+                "language-version",
+                Box::new(with("\"language_version\"", "metal9.9")),
+                version,
+            ),
+        ]
+    } else {
+        let unsaid = "does not say what card";
+        vec![
+            ("no-arch", Box::new(without("\"arch\"")), unsaid),
+            ("arch-name", Box::new(with("\"arch\"", "x86")), unsaid),
+            (
+                "arch",
+                Box::new(with("\"arch\"", "sm_999")),
+                "compute capability 999",
+            ),
+            // A language's version is what another device's pack says.
+            (
+                "language-version",
+                Box::new(replaced(
+                    &format!("{language},"),
+                    &format!("{language}, \"language_version\": \"metal4.0\","),
+                )),
+                "which a card's pack does not say",
+            ),
+        ]
+    };
+    for (name, manifest, says) in cases {
+        let dir = changed_device(name, manifest, untouched, false);
+        let refusal = refused(&dir);
+        assert!(refusal.contains(says), "{name}: {refusal}");
+    }
+
+    // What a kernel's record says of its image and its launch. An image is
+    // a card's text, which ends with its one zero byte, or one of Metal's
+    // libraries, from its first four letters to its last four.
+    let (whole, launched) = if DEVICE == "METAL" {
+        ("is not a Metal library", "a GPU does not launch")
+    } else {
+        ("ends with a zero byte", "a card does not launch")
+    };
+
     let first = "\"operation\": ";
     let cases: Vec<(&str, OfLine, &str)> = vec![
         (
@@ -1716,7 +2043,7 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
         (
             "image-cut",
             Box::new(|line| {
-                // One byte fewer: the image's last is then not the zero.
+                // One byte fewer: the image is then not all of itself.
                 let image = field(line, "\"image\"");
                 let length: usize = image[image.rfind(' ').unwrap() + 1..image.len() - 1]
                     .parse()
@@ -1724,12 +2051,12 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
                 let cut = image.replace(&format!(" {length}]"), &format!(" {}]", length - 1));
                 line.replace(&image, &cut)
             }),
-            "ends with a zero byte",
+            whole,
         ),
         (
             "image-two",
             Box::new(|line| {
-                // And one byte more: it is two images.
+                // And one byte more: it runs into the next.
                 let image = field(line, "\"image\"");
                 let length: usize = image[image.rfind(' ').unwrap() + 1..image.len() - 1]
                     .parse()
@@ -1737,7 +2064,7 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
                 let more = image.replace(&format!(" {length}]"), &format!(" {}]", length + 1));
                 line.replace(&image, &more)
             }),
-            "ends with a zero byte",
+            whole,
         ),
         (
             "no-image",
@@ -1757,22 +2084,31 @@ fn a_devices_pack_that_is_not_this_provers_is_refused() {
         (
             "no-groups",
             Box::new(|line| line.replace(&field(line, "\"global\""), "\"global\": [0, 1, 1]")),
-            "a card does not launch",
+            launched,
         ),
         (
             "no-threads",
             Box::new(|line| line.replace(&field(line, "\"local\""), "\"local\": [1, 0, 1]")),
-            "a card does not launch",
+            launched,
         ),
         (
             "threads",
             Box::new(|line| line.replace(&field(line, "\"local\""), "\"local\": [64, 32, 1]")),
-            "a card does not launch",
+            launched,
         ),
         (
             "groups",
-            Box::new(|line| line.replace(&field(line, "\"global\""), "\"global\": [1, 65536, 1]")),
-            "a card does not launch",
+            // More groups along an axis than a card starts. Metal has no
+            // such number, and there the case is of no groups along one.
+            Box::new(|line| {
+                let many = if DEVICE == "METAL" {
+                    "[1, 0, 1]"
+                } else {
+                    "[1, 65536, 1]"
+                };
+                line.replace(&field(line, "\"global\""), &format!("\"global\": {many}"))
+            }),
+            launched,
         ),
         (
             "two-axes",
@@ -2207,8 +2543,12 @@ fn a_device_is_named_by_one_of_two_names_and_its_pack_is_looked_for() {
     assert!(refused(DEVICE).contains(DEVICE_DIRECTORY));
     // What a pack calls the device, where it is and what its kernels are
     // compiled to are what the Python side writes: for a CUDA card these.
+    let written = (DEVICE_DIRECTORY, DEVICE_LANGUAGE, DEVICE_IMAGE_FILE);
     if DEVICE == "CUDA" {
-        assert_eq!((DEVICE_DIRECTORY, DEVICE_LANGUAGE), ("cuda", "PTX"));
+        assert_eq!(written, ("cuda", "PTX", "kernels.ptx"));
+    } else {
+        assert_eq!(DEVICE, "METAL");
+        assert_eq!(written, ("metal", "MTLB", "kernels.mtlb"));
     }
     assert_eq!(
         KernelPack::open_on(&repository_pack(), &build_dir(), "CPU")
@@ -2242,20 +2582,29 @@ fn a_device_is_named_by_one_of_two_names_and_its_pack_is_looked_for() {
             "{name}: {refusal}"
         );
     }
-    // And one that says what card it was compiled for.
-    let dir = changed_pack(
-        "cpu-arch",
-        |text| {
-            text.replacen(
-                "\"language\": \"C\",",
-                "\"language\": \"C\", \"arch\": \"sm_80\",",
-                1,
-            )
-        },
-        same,
-        false,
-    );
-    assert!(KernelPack::open(&dir, &build_dir()).is_err());
+    // And one that says what card it was compiled for, or what version of
+    // a device's language its kernels are.
+    for (name, more) in [
+        ("cpu-arch", "\"arch\": \"sm_80\""),
+        ("cpu-language-version", "\"language_version\": \"metal4.0\""),
+    ] {
+        let dir = changed_pack(
+            name,
+            |text| {
+                text.replacen(
+                    "\"language\": \"C\",",
+                    &format!("\"language\": \"C\", {more},"),
+                    1,
+                )
+            },
+            same,
+            false,
+        );
+        match KernelPack::open(&dir, &build_dir()) {
+            Ok(_) => panic!("{name} was opened"),
+            Err(why) => assert!(why.contains("the pack a prover opens first is C"), "{why}"),
+        }
+    }
 }
 
 /// The least of three timings of `work`, in milliseconds.

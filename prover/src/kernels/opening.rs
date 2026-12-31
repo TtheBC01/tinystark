@@ -29,6 +29,7 @@
 //!
 //! Nothing here is arithmetic: every sum and product is a kernel's.
 
+use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 
 use super::blake2s::{fetch_lifted, lifted};
@@ -38,6 +39,7 @@ use super::secure::{
     block_log, checked_rows, order_of, Fold, MAX_DEVICE_LOG_ROWS, MIN_SECURE_LOG_ROWS,
     NUMERATOR_COLUMNS, QUOTIENT_CONSTANTS,
 };
+use super::traffic::For;
 use super::{ArgumentJson, KernelJson, KernelPack, Wanted};
 
 /// A value of the extension field is four of the base field.
@@ -139,8 +141,12 @@ pub struct DeviceQuotientTerm<'a> {
 /// Buffers of the card that a call holds for as long as it runs, and that
 /// are no column's. Dropped, each is given back by the next thread to take
 /// the card: a call that fails gives back what it held.
+///
+/// With them, the bytes of the card's memory that the call has taken for
+/// columns it will keep: the budget counts a column when it is kept, and
+/// room is made for the next with these in mind.
 #[derive(Default)]
-pub(super) struct Held(Vec<Option<Buffer>>);
+pub(super) struct Held(Vec<Option<Buffer>>, usize);
 
 impl Held {
     /// `words` values of the card's memory, by a number to ask for them by.
@@ -150,6 +156,24 @@ impl Held {
         words: usize,
     ) -> Result<usize, String> {
         self.0.push(Some(session.buffer(words)?));
+        Ok(self.0.len() - 1)
+    }
+
+    /// `words` values for a result that is kept as a column, by a number to
+    /// ask for them by: memory of the host's where the device writes a
+    /// column there, and else the device's, with room made in the budget
+    /// for it and for the columns taken before it
+    /// ([`resident::column_buffer`]).
+    pub(super) fn take_column(
+        &mut self,
+        session: &mut Session<'_>,
+        words: usize,
+    ) -> Result<usize, String> {
+        let buffer = resident::column_buffer(session, words, self.1)?;
+        if !buffer.is_lent() {
+            self.1 += buffer.bytes();
+        }
+        self.0.push(Some(buffer));
         Ok(self.0.len() - 1)
     }
 
@@ -207,6 +231,57 @@ impl Drop for Held {
             for buffer in self.0.drain(..).flatten() {
                 card.drop_later(buffer, None);
             }
+        }
+    }
+}
+
+/// The device, held by a call, with memory of the host's lent to it for as
+/// long as the call runs: values a kernel of the call reads where they lie,
+/// with nothing sent, on a device whose memory is the host's.
+///
+/// Dropped, what was lent is given back, which waits for the kernels that
+/// read it. The values are borrowed until then, so nothing writes or frees
+/// them under a kernel. It is made after the session and whatever else the
+/// call holds of the device is made after it, so that it is the last of
+/// them dropped but for the session; and it is never forgotten.
+pub(super) struct Lending<'s, 'a, 'v> {
+    session: &'s mut Session<'a>,
+    lent: Vec<Buffer>,
+    values: PhantomData<&'v [u32]>,
+}
+
+impl<'s, 'a, 'v> Lending<'s, 'a, 'v> {
+    pub(super) fn new(session: &'s mut Session<'a>) -> Self {
+        Self {
+            session,
+            lent: Vec::new(),
+            values: PhantomData,
+        }
+    }
+
+    /// The device, for the rest of what the call does.
+    pub(super) fn session(&mut self) -> &mut Session<'a> {
+        self.session
+    }
+
+    /// Where `values` are for a kernel to read, lent: nothing, where the
+    /// device's memory is not the host's or the memory is not what it
+    /// takes, and the caller sends them.
+    pub(super) fn lend(&mut self, values: &'v [u32]) -> Option<Address> {
+        // SAFETY: the values are borrowed for as long as this is: good for
+        // reading, and not written, until it is dropped and the buffer
+        // given back.
+        let buffer = unsafe { self.session.lend(values.as_ptr(), values.len()) }?;
+        let address = buffer.at(0);
+        self.lent.push(buffer);
+        Some(address)
+    }
+}
+
+impl Drop for Lending<'_, '_, '_> {
+    fn drop(&mut self) {
+        for buffer in self.lent.drain(..) {
+            self.session.release(buffer);
         }
     }
 }
@@ -315,7 +390,7 @@ impl KernelPack {
             return Err("the pack has no device to keep a column on".into());
         }
         let card = card::device()?;
-        let session = &mut card.session()?;
+        let session = &mut card.session_for(For::Kept)?;
         resident::make_room(session, 4 * values.len())?;
         let buffer = session.buffer(values.len())?;
         if let Err(why) = session.send(&buffer, 0, values) {
@@ -361,10 +436,9 @@ impl KernelPack {
         let block = 1usize << log_block;
         let (x, y) = (x.place(Layout::Held), y.place(Layout::Held));
         let card = card::device()?;
-        let session = &mut card.session()?;
+        let session = &mut card.session_for(For::Weights)?;
         let mut held = Held::default();
-        resident::make_room(session, 4 * COORDINATES * rows)?;
-        let weights = held.take(session, COORDINATES * rows)?;
+        let weights = held.take_column(session, COORDINATES * rows)?;
         let constants = held.sent(session, &constants)?;
         let (x, y) = (
             held.there(session, &x, rows)?,
@@ -418,7 +492,7 @@ impl KernelPack {
         let mut fetched = vec![0u32; COORDINATES * parts * launches];
         {
             let (values, weights) = (values.place(Layout::Held), weights.place(Layout::Held));
-            let session = &mut card::device()?.session()?;
+            let session = &mut card::device()?.session_for(For::Sums)?;
             let mut held = Held::default();
             let sums = held.take(session, fetched.len())?;
             let values = held.there(session, &values, rows)?;
@@ -501,7 +575,7 @@ impl KernelPack {
         // coefficients; and two places for the sums of every row, written in
         // turn: what a kernel writes is never what it reads.
         let (first, flat, turn) = {
-            let session = &mut card.session()?;
+            let session = &mut card.session_for(For::Quotients)?;
             let mut first = vec![0u32; COORDINATES * block];
             for (c, value) in start.into_iter().enumerate() {
                 first[c * block..(c + 1) * block].fill(value);
@@ -527,7 +601,7 @@ impl KernelPack {
                 .iter()
                 .map(|column| column.place(Layout::Held))
                 .collect();
-            let session = &mut card.session()?;
+            let session = &mut card.session_for(For::Quotients)?;
             let mut sent = Held::default();
             let mut inputs = vec![Address::NONE; 2 + count];
             inputs[1] = held.at(flat, COORDINATES * at);
@@ -548,11 +622,10 @@ impl KernelPack {
             }
             sums = Some(into);
         }
-        let session = &mut card.session()?;
-        resident::make_room(session, 4 * COORDINATES * rows)?;
+        let session = &mut card.session_for(For::Quotients)?;
         let mut which = [0; COORDINATES];
         for which in &mut which {
-            *which = held.take(session, rows)?;
+            *which = held.take_column(session, rows)?;
         }
         let into = which.map(|which| held.at(which, 0));
         for from in (0..rows).step_by(block) {
@@ -631,9 +704,8 @@ impl KernelPack {
         let smaller = smaller.map(|column| column.place(Layout::Held));
         let larger = larger.map(|column| column.place(Layout::Held));
         let card = card::device()?;
-        let session = &mut card.session()?;
+        let session = &mut card.session_for(For::Quotients)?;
         let mut held = Held::default();
-        resident::make_room(session, 4 * COORDINATES * rows)?;
         // The unit of each coordinate, a coordinate's four words together.
         let mut units = [0u32; COORDINATES * COORDINATES];
         for c in 0..COORDINATES {
@@ -650,7 +722,7 @@ impl KernelPack {
         let mut large = [Address::NONE; COORDINATES];
         for c in 0..COORDINATES {
             lifts[c] = held.take(session, block)?;
-            made[c] = held.take(session, rows)?;
+            made[c] = held.take_column(session, rows)?;
             small[c] = held.there(session, &smaller[c], from)?;
             large[c] = held.there(session, &larger[c], rows)?;
         }
@@ -737,7 +809,7 @@ impl KernelPack {
         // block of each coordinate, for a term that is lifted; and two
         // places for the sums of every row, written in turn.
         let (nothing, constants, lifts, turn) = {
-            let session = &mut card.session()?;
+            let session = &mut card.session_for(For::Quotients)?;
             // Each term's at a place of its own that is a multiple of
             // sixteen words on: a kernel may read several of a buffer's
             // words at once, from an address that is a multiple of as many.
@@ -766,7 +838,7 @@ impl KernelPack {
             let from = rows >> log_ratio;
             let numerators = term.numerators.map(|column| column.place(Layout::Held));
             let (x, y) = (x.place(Layout::Held), y.place(Layout::Held));
-            let session = &mut card.session()?;
+            let session = &mut card.session_for(For::Quotients)?;
             let mut sent = Held::default();
             let mut there = [Address::NONE; COORDINATES];
             for (there, place) in there.iter_mut().zip(&numerators) {
@@ -812,11 +884,10 @@ impl KernelPack {
             }
             sums = Some(into);
         }
-        let session = &mut card.session()?;
-        resident::make_room(session, 4 * COORDINATES * rows)?;
+        let session = &mut card.session_for(For::Quotients)?;
         let mut made = [0; COORDINATES];
         for made in &mut made {
-            *made = held.take(session, rows)?;
+            *made = held.take_column(session, rows)?;
         }
         let into = made.map(|which| held.at(which, 0));
         for at in (0..rows).step_by(block) {
@@ -869,15 +940,14 @@ impl KernelPack {
         let per_block = kind.twiddles(block);
         let values = values.map(|column| column.place(Layout::Held));
         let card = card::device()?;
-        let session = &mut card.session()?;
+        let session = &mut card.session_for(For::Folds)?;
         let mut held = Held::default();
-        resident::make_room(session, 4 * COORDINATES * rows)?;
         let (twiddles, alpha) = (held.sent(session, twiddles)?, held.sent(session, &alpha)?);
         let wrote = held.take(session, COORDINATES * block)?;
         let mut made = [0; COORDINATES];
         let mut there = [Address::NONE; COORDINATES];
         for c in 0..COORDINATES {
-            made[c] = held.take(session, rows)?;
+            made[c] = held.take_column(session, rows)?;
             there[c] = held.there(session, &values[c], 2 * rows)?;
         }
         let into = made.map(|which| held.at(which, 0));
@@ -899,5 +969,49 @@ impl KernelPack {
         self.secure_rows[0].fetch_add(rows as u64, Ordering::Relaxed);
         self.device_done(true, rows)?;
         Ok(kept)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call counts what it has taken of the device's memory for columns
+    /// it will keep, which is what room is made for with the next. What is
+    /// written in the host's memory takes none and is not counted, and
+    /// neither is a buffer that is no column's.
+    ///
+    /// Run with a device named, as `tests/kernels_device.rs` says.
+    #[test]
+    fn a_call_counts_what_it_takes_of_the_devices_memory_for_columns() {
+        crate::backend::TinygradBackend::use_test_kernels();
+        let pack = crate::backend::TinygradBackend::kernels().unwrap();
+        if pack.device().is_none() {
+            eprintln!("no device is named: not run");
+            return;
+        }
+        let card = card::device().unwrap();
+        const SMALL: usize = (1 << 11) + 72;
+        const LARGE: usize = 1 << 16;
+        let mut session = card.session().unwrap();
+        let mut held = Held::default();
+        let first = held.take_column(&mut session, SMALL).unwrap();
+        assert_eq!(held.1, 4 * SMALL);
+        let second = held.take_column(&mut session, SMALL).unwrap();
+        assert_eq!((first, second), (0, 1));
+        assert_eq!(held.1, 2 * 4 * SMALL);
+        assert!(!held.buffer(first).is_lent() && !held.buffer(second).is_lent());
+        // One large enough to be written in the host's memory, where that
+        // is the device's.
+        let large = held.take_column(&mut session, LARGE).unwrap();
+        let in_host = held.buffer(large).is_lent();
+        assert_eq!(in_host, resident::made_in_host(LARGE));
+        let columns = 2 * 4 * SMALL + if in_host { 0 } else { 4 * LARGE };
+        assert_eq!(held.1, columns);
+        // And what is no column's.
+        held.take(&mut session, SMALL).unwrap();
+        held.sent(&mut session, &[1, 2, 3]).unwrap();
+        assert_eq!(held.1, columns);
+        assert_eq!(held.buffer(large).words(), LARGE);
     }
 }

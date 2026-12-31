@@ -10,7 +10,25 @@ recommended. Step 1 is done on both machines, and the owner said to go on.
 its loader, and a CUDA proof is the same bytes in the same time.
 [Step 3, the Metal pack, is built](#step-3-the-metal-pack): on a Mac,
 `python -m tinystark kernels DIR --device METAL` writes a pack of compiled kernels, and
-anywhere else it is refused. No Metal loader is built: the prover cannot read that pack yet.**
+anywhere else it is refused.
+[Step 4, the Metal loader, is built](#step-4-the-metal-loader): a prover built on a Mac
+loads that pack and keeps a proof's columns on the GPU, every test of a device passes
+through Metal, and DeiT-Tiny's proof there is the SIMD backend's byte for byte. It is
+slower than the Mac's processor: a quarter to a half slower, 9.2 to 12.3 seconds a proof
+against 7.3 to 8.9. The copies between the host's memory and the GPU's, which on a Mac are
+one memory, are what step 5 is for. [Step 5 has a design](METAL_ONE_MEMORY.md), approved by
+the owner, whose first five steps are built: the FFT left on the processor, which alone was
+measured to bring Metal level with it; a proof's copies counted by what they were for; an
+allocator that makes the host's large allocations memory Metal can wrap; columns lent to
+the GPU with no copy, with which a proof through Metal is ahead of the Mac's processor;
+and what the GPU makes written where the host reads it, with which no column is copied
+either way and a proof through Metal takes 6.9 seconds where it took 7.4. What a Mac
+gains over its processor is measured: timed in turn the three ways are level, 7.7 seconds;
+Metal is a tenth ahead in a row of its own and half as slow again for one proof on an idle
+machine. On that measurement a Metal pack now leaves the constraints and a column at a
+point to the processor too, as it leaves the FFT, and a proof through Metal takes 6.1
+seconds against 7.7: a fifth less, timed in turn, with its first proofs from an idle
+machine at the processor's 7.7.**
 [On this machine](#step-1-the-half-done-here) DeiT-Tiny is proved on the tinygrad backend and
 through the 3080, every proof the SIMD backend's. [On the Mac](#step-1-the-half-done-on-the-mac)
 the prover builds and every test passes with nothing changed, Apple's compiler takes every
@@ -296,9 +314,9 @@ Each ends with its tests passing and a report, and none starts without the owner
 | 1 | **The Mac as it is, and a reading.** **Done: [here](#step-1-the-half-done-here) and [on the Mac](#step-1-the-half-done-on-the-mac).** Build the prover and the package on the Mac with no Metal: the Rust tests, the CPU's kernels through them, the light Python tests. Then, from Python with tinygrad's own Metal runtime and no code of ours on the GPU: compile a test pack's kernels with Apple's compiler, run each against the CPU's kernel, and time a few against the CPU. Read the device's limits. **And DeiT-Tiny:** proved here on the CPU's kernels and through the 3080, which has not been done, and on the Mac with no device | Here and the Mac | A list of what did not build or pass on macOS. Whether every kernel compiles and agrees, DeiT-Tiny's constraints among them. Compile times. A first figure for the GPU against the CPU's kernels. DeiT-Tiny's proof, time and memory on both machines. **The owner decides whether to go on** |
 | 2 | **The seam.** **[Built](#step-2-the-seam).** `cuda.rs`'s surface becomes the card's; an address becomes a type; the names in tests and messages stop assuming CUDA. No Metal code | Here | Every Rust and Python test passes on the 3080 as before, proofs are byte for byte the same, and a proof takes what it takes today |
 | 3 | **The Metal pack.** **[Built](#step-3-the-metal-pack).** Python writes one on a Mac and refuses elsewhere. The manifest's head. A test that runs everywhere: tinygrad still renders one kernel of each kind for Metal | Here and the Mac | A pack written on the Mac, every refusal tested |
-| 4 | **The Metal loader.** `metal.rs`, and the prover reading a Metal pack | The Mac | The card's tests pass through Metal: every kernel bit for bit Stwo's, columns kept on the device with room and with none, whole proofs byte for byte the SIMD backend's. Each new condition removed in turn and caught. Timed |
-| 5 | **One memory.** Measure the copies and the doubled memory. Design columns that are not copied, and build them if the measurement says to | The Mac | A measurement and the owner's decision; if built, the same tests and a timing |
-| 6 | **What a Mac gains.** DeiT-Tiny on one photograph: through Metal, on the CPU's kernels and on the SIMD backend, in turn, every proof held to step 1's byte for byte. `tools/card_run` takes a device's name and a model other than SmolLM2 | The Mac | The timings beside step 1's for the 3080, and what is still on the host |
+| 4 | **The Metal loader.** **[Built](#step-4-the-metal-loader).** `metal.rs`, and the prover reading a Metal pack | The Mac | The card's tests pass through Metal: every kernel bit for bit Stwo's, columns kept on the device with room and with none, whole proofs byte for byte the SIMD backend's. Each new condition removed in turn and caught. Timed |
+| 5 | **One memory.** **[Designed, in a document of its own](METAL_ONE_MEMORY.md), which replaces this step and the next with six smaller ones. Approved.** Measure the copies and the doubled memory. Design columns that are not copied, and build them if the measurement says to | The Mac | A measurement and the owner's decision; if built, the same tests and a timing |
+| 6 | **What a Mac gains.** **[Measured, as step 5.6 of the design](METAL_ONE_MEMORY.md#step-56-what-a-mac-gains).** DeiT-Tiny on one photograph: through Metal, on the CPU's kernels and on the SIMD backend, in turn, every proof held to step 1's byte for byte. `tools/card_run` takes a device's name and a model other than SmolLM2 | The Mac | The timings beside step 1's for the 3080, and what is still on the host |
 
 Step 4 is the largest. Step 2 is the only one that touches code a CUDA proof runs, so it gets
 the whole matrix of card tests here and a timing before and after.
@@ -703,6 +721,171 @@ device's pack, and the CPU's and a card's are the same bytes.
 runners have no Metal. It has no Mac, so the two tests of a written pack run on the iMac
 alone: decision 7 stands.
 
+## Step 4, the Metal loader
+
+Built on 2026-12-30: written and type-checked on this machine, run on the iMac.
+
+### What was built
+
+- **`prover/src/kernels/metal.rs`**, the loader: 1,850 lines, 500 of them its tests. It has
+  the surface `cuda.rs` has, and `kernels.rs` builds one of the two: Metal on an
+  Apple-silicon Mac, a card anywhere else. Nothing else in the prover knows which.
+- **Metal is called by hand**, as approved: the Objective-C runtime, Metal's one function
+  that gives the GPU, and the system's function that makes the data a library is loaded
+  from, each opened through the system's loader and declared in the file. No dependency
+  was added.
+- **A prover on a Mac reads a Metal pack.** The manifest's `language_version` is read. A
+  pack is refused before a proof begins if it does not say its GPU's family or its
+  language version, if this GPU is not of that family, or if this macOS is older than the
+  first that loads that version. A card's pack that says a language version is refused,
+  and so is the CPU's.
+- **A kernel is checked when the pack is opened**: its image is inside the file, begins
+  `MTLB`, ends `ENDT` and names the kernel; its launch has no axis of nothing and no more
+  than 1,024 threads in a group; it takes from one to 31 buffers. When it is loaded, its
+  pipeline's own limit of threads is checked.
+- **Python**: `st.setup(..., device="METAL")`, `st.prove` and `Prover(device="METAL")`
+  take the name, which step 3 left for now. Off a Mac, setup says a Metal pack is written
+  on a Mac and writes nothing.
+
+### How it differs from the card's loader
+
+- **Launches go many to a command buffer**, 64 at the most, handed to the GPU when the
+  buffer is full, when something waits, and when the thread gives the GPU up. tinygrad's
+  own runtime hands over one launch at a time and paid 0.2 to 0.5 milliseconds for each at
+  step 1.
+- **The host waits only for what matters.** A buffer's bytes are the host's to read and
+  write, so a copy to the GPU or from it is the host's own and must not overtake a kernel.
+  The loader keeps a list of the buffers that kernels not yet waited for touch. A copy to
+  or from a buffer on the list waits; any other does not.
+- **A copy on the GPU is a blit**, in its turn among the launches. A fill is the host's,
+  after a wait.
+- **Memory is counted by the loader.** Metal gives more than there is, so what the loader
+  holds is kept under what Metal recommends for a process, 19 GB on this Mac, and the
+  columns under their budget.
+- **Objects are kept and released by hand**, with a pool for each time a thread holds the
+  GPU.
+
+### Three things that changed outside the loader
+
+- **A sum's record in a device's pack is refused before the loader looks at it**, where it
+  was refused after. The loader would say the image does not name the kernel, which is
+  true and is not what is wrong.
+- **The card's memory margin** is the CUDA loader's own constant now: a device's loader
+  says how much its columns may take, and the list no longer assumes a card's free memory.
+- **The tests of a device that count** what the device was asked take the device alone
+  while they count. They share one device and one count with the tests beside them, and
+  on the Mac one of them failed two runs in six for it. The fault was the test's, and was
+  there on a card too.
+
+### The budget is an eighth of what Metal recommends
+
+The plan proposed half. Measured on DeiT-Tiny, with the host's part of the proof at 14 GB
+of the Mac's 24:
+
+| Columns may take | A proof, seconds | Most memory, GB | |
+| --- | --- | --- | --- |
+| Half of what Metal recommends, 9.5 GB | 21.5 | 21.6 | one run; the Mac swapped 5.7 GB |
+| 6 GB | 13.1, 13.6, 13.2 | 18.5 | |
+| 4 GB | 13.9, 13.4, 11.7 | 18.3 | |
+| 2 GB | 9.5, 9.2, 9.4 | 16.1 | |
+| Nothing | 11.4, 12.4, 11.4 | 15.4 | |
+| **An eighth, 2.4 GB: the default** | 9.6, 9.6 and one of 11.4 | 15.5 | in a later run 11.6, 12.1, 12.3 |
+
+More room is slower, because a column kept on the GPU is held twice while the host has its
+copy, and the machine runs short. An eighth is from one Mac and one model.
+`TINYSTARK_DEVICE_MEMORY` says otherwise.
+
+### What a proof takes
+
+DeiT-Tiny, one image, on the iMac: two runs of three rounds, the ways in turn within a
+round. Every proof is the Linux machine's SIMD proof byte for byte.
+
+| | First run, seconds | Second run, the finished code | Most memory, GB |
+| --- | --- | --- | --- |
+| The SIMD backend | 7.5, 7.5, 7.4 | 9.0, 7.5, 7.6 | 12.9 to 13.9 |
+| tinygrad's CPU kernels | 7.4, 7.3, 7.3 | 8.9, 8.1, 7.4 | 13.6 to 14.2 |
+| **Through Metal, 2 GB for columns, then the default of 2.4** | **9.5, 9.2, 9.4** | **11.6, 12.1, 12.3** | 15.2 to 16.1 |
+| Through Metal with no room | 11.4, 12.4, 11.4 | 13.4, 13.1, 11.9 | 14.5 to 15.4 |
+
+- **Metal is a quarter to a half slower than the Mac's processor**, where the 3080 is a
+  quarter quicker than the Ryzen.
+- **The copies are most of it.** With 2 GB the prover copied 21 to 22 GB to the GPU's
+  buffers and 12 GB from them in one proof: 2.9 to 3.9 seconds and 2.4 to 2.6, with the
+  waits for kernels among them. Each is a copy from the Mac's memory to the Mac's memory.
+- **The Mac's figures move between runs**, by a quarter for Metal here, and the
+  processor's were 10 to 11 seconds at step 1 where they are 7.4 now. Why was not looked
+  into. A comparison is good within a run, and within each run Metal is the slower.
+- **The GPU did the work a card does**: 172,722 launches, 4,534 columns kept, 2,361 of
+  them moved out for want of room.
+
+### What was checked
+
+| What | Result |
+| --- | --- |
+| `cargo fmt --check`; clippy with warnings refused, both builds, on the Mac; and for the Mac's target, here | pass |
+| **On the Mac: every Rust test with every proof made through Metal, with room** | **603 pass** (600 on the first version of the loader) |
+| The same with room for no column | 603 pass |
+| The same through Metal with kernels of one size | 584 pass |
+| The device's tests and the kernels' own with debug checks and room, and the device's with none | pass |
+| The device's tests ten times over, after the tests that count were given the device alone | 19 pass each time |
+| Every Rust test on the CPU's kernels, and on the default build, on the Mac | 603 and 472 pass |
+| The Python tests of Metal and of devices on the Mac, with a model set up and proved on `METAL` and a wrong kernel's proof refused | 10 pass, 5 skip themselves |
+| The Python tests of the kernels and of the backends on the Mac | 81 pass |
+| DeiT-Tiny through Metal, at every budget tried, 27 proofs | Each the Linux machine's SIMD proof, byte for byte |
+| **Here, on the 3080: every Rust test through the card with room, with none, on the CPU's kernels, optimized and with debug checks** | 598 pass each way |
+| Here: through the card with kernels of one size; the default build | 579 and 472 pass |
+| Here: the Python tests of the kernels, the backends, the devices and Metal, the slow ones too | 93 pass, 3 skip themselves |
+
+The Mac's last full runs were of the finished loader. Two tests of the loader's own were
+put in a better order after them, and the loader's, the device's and the columns' tests
+were run again through Metal: 32, 19 and 13 pass.
+
+### Each check, removed in turn
+
+Fifty alterations, in copies, each of something this step wrote: 44 on the Mac, 5 on this
+machine for what a card's build has of it, and one in Python. Every one made a test fail.
+The unaltered copies passed first.
+
+| Made wrong | Caught by |
+| --- | --- |
+| The device's name, its pack's directory, its language, its file | The device's tests and the loader's own |
+| A family's number, a version's first macOS, a pack that says neither, a GPU of another family, an older macOS | The loader's test of what loads a pack |
+| An address's arithmetic, an overlap, a copy that does not look for one | The loader's tests of an address and of a copy |
+| An image outside the file, of no bytes, not a library at either end, not naming its kernel; a launch of nothing or of too many threads; no buffers or too many | The loader's test of a kernel's record |
+| A kernel of more threads than its pipeline starts | Its own test |
+| Memory given past the limit, not counted, still counted when freed | The loader's test of memory |
+| The host not waiting for kernels, a launch's or a copy's buffers not kept as touched, a fill that does not wait | The loader's test of a copy and the device's tests |
+| A pack's language version not read; the CPU's pack saying one; a card's pack saying one; a sum not refused first | The test of packs that are refused, on both machines |
+| A prover not said to run on Metal | The Python tests of a device's name |
+
+One did not fail cleanly the first time: the test of a kernel's threads stopped for ever
+where it should have failed, because a kernel it had loaded was dropped while it held the
+device. The test was put in order and the alteration run again.
+
+### Not tested, and why
+
+- **What a command buffer that fails says.** The loader reads each buffer's error when it
+  waits. No kernel here fails on the GPU, and none was made to.
+- **A Mac that is not this one.** One M4 on macOS 26.6. An older family of GPU, an older
+  macOS and its older version of Metal's language are refused or loaded by rules that
+  have tests, and were not run.
+- **The words of the refusal when the GPU has no memory left.** That none is given past
+  the limit has a test; the message a caller then gets has not.
+
+### What it says
+
+- **The loader is right and is not worth using as it stands.** Every kernel on the GPU is
+  held to the proof library by the tests a card's are, and a proof is the same bytes. On
+  this Mac it is slower than not using the GPU.
+- **Step 5 is the step that could change that**, and step 1 said it would be. A column
+  made on the host need not be copied to be read by a kernel, and one made on the GPU need
+  not be copied to be read by the host. That takes the 5 seconds of copies out and the
+  doubled memory with them.
+- **And the FFT need not go to the GPU at all.** Step 1 found the M4's processor quicker
+  at it. With one memory the CPU's kernels can transform a column where it lies and the
+  GPU hash it there, with no copy between. That is a design the card's loader could not
+  have, and it is step 5's to make.
+
 ## Decisions for the owner
 
 Approved as recommended on 2026-12-29.
@@ -751,8 +934,8 @@ Approved as recommended on 2026-12-29.
 - **How long a kernel may run.** macOS stops a command buffer that holds the GPU too long,
   and Apple does not publish how long that is. The longest launch at step 1 was 23
   milliseconds. Many launches in one buffer, which the loader wants, run longer.
-- **The gain.** [Modest by step 1's reading](#what-it-says-1), and not known for a whole
-  proof. The CPU's kernels win at the FFT.
+- **The gain.** None yet: [through the loader of step 4 a proof is slower](#what-a-proof-takes)
+  than on the Mac's processor. Whether step 5 turns that into a gain is not known.
 - **Memory.** DeiT-Tiny takes 14 GB of the Mac's 24 with no device, and a column kept on the
   GPU takes from the same memory until step 5. Its columns are more than 7 GB, so the two
   [do not fit together](#what-it-says-1).

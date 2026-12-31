@@ -61,7 +61,9 @@ def main(arguments: list[str] | None = None) -> int:
         type=int,
         help="write every operation a device has kernels for, for this many rows and more, "
         "as a power of two. That is for tests and for measuring a device: without it the "
-        "pack has what reads a column where it lies on a device, for columns of 2^16 values and more",
+        "pack has what reads a column where it lies on a device, for columns of 2^16 values and "
+        "more, less what the device is no quicker at than the processor: for METAL, the FFT, "
+        "the constraints and a column at a point",
     )
     kernels.add_argument(
         "--max-log-size",
