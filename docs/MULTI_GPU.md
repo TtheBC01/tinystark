@@ -3,12 +3,13 @@
 A plan to prove a chain's segments on every card a machine has, as many at a time as there
 are cards.
 
-Status on 2026-12-31: **approved by the owner as drafted, with each recommended
+Status on 2027-01-01: **approved by the owner as drafted, with each recommended
 [decision](#decisions-for-the-owner).** Steps [1](#step-1-built-a-card-by-its-number) and
 [2](#step-2-built-the-handing-out) are built and
 [step 3 is measured](#step-3-measured-several-at-once-on-this-machine), with the rule for
-threads it chose built. Step 4, two cards on a rented machine, is not begun, and
-[decision 5](#decisions-for-the-owner) is the owner's to make now.
+threads it chose built. Step 4, two cards on a rented machine, is
+[prepared](#step-4-prepared-what-to-take-and-what-to-run) and not run: it waits on the
+rental. [Decision 5](#decisions-for-the-owner) is the owner's to make now.
 It follows [the measurement on a rented card](DEVICE_COLUMNS.md#step-6-measured-a-card-that-holds-a-proof),
 whose figures it uses.
 
@@ -196,7 +197,7 @@ before and after.
 | 1 | **A card by its number.** The loader opens the card named; the names in Python and to the prover; the refusals. [Built](#step-1-built-a-card-by-its-number) | Every test passes as today with `CUDA` and with `CUDA:0`; `CUDA:1` is refused on this machine with the count in the message; `METAL:1` and `CPU:1` are refused. Proofs the same bytes, a proof's time unchanged |
 | 2 | **The handing out**, with devices named several times. The list, the order, the processes, the failure of one. [Built](#step-2-built-the-handing-out) | A chain proved on `CPU,CPU` and on `CUDA:0,CUDA:0` is the same bytes as proved in turn; a process made to fail fails the command and leaves no chain proof; a rerun goes on where it stopped. The CPU's tests light enough for CI |
 | 3 | **Measured here.** Two at once on the 3080 with the shares of its memory, and the threads for each process. [Measured](#step-3-measured-several-at-once-on-this-machine) | A table, and the thread rule chosen from it |
-| 4 | **Two cards**, on a rented machine. SmolLM2's chain on one card and on two, by `tools/card_run` with a device list | That the second card is the one used, every proof the same bytes, and the chain's seconds on one and two |
+| 4 | **Two cards**, on a rented machine. SmolLM2's chain on one card and on two, by `tools/card_run` with a device list. [Prepared](#step-4-prepared-what-to-take-and-what-to-run) | That the second card is the one used, every proof the same bytes, and the chain's seconds on one and two |
 
 ### Tests
 
@@ -573,6 +574,127 @@ It is there now: a device named twice. It pays on a card that holds the proofs a
 on one that does not, by a fifth here. *Recommended:* leave it as it is, done only when a
 device is named twice, never unasked, and said in the documentation with both figures.
 Nothing more would be built.
+
+## Step 4, prepared: what to take and what to run
+
+On 2027-01-01. Nothing is measured on two cards yet: this is what makes the measurement a
+matter of an hour on a rented machine. `tools/card_run` takes a list of devices, and it was
+tried here from end to end with this machine's one card named twice.
+
+**The trial**, on this machine's 3080 named twice, `DEVICES=CUDA:0,CUDA:0`: packed,
+unpacked somewhere else, built there from nothing, and every stage run. Its figures are
+step 3's, which is what a trial is for:
+
+| The chain with | Seconds | Proofs the run's own | Cards whose memory rose | The host's memory rose by |
+| --- | --- | --- | --- | --- |
+| `CUDA:0` | 89.1, and 88.6 and 91.6 in the first trial | 11 of 11 | One, by 8.5 GB | 19 GB |
+| `CUDA:0,CUDA:0` | 105.9, and 105.3 and 105.7 | 11 of 11 | One, by 8.1 GB | 39 GB |
+| `CPU` | 126.2 | 11 of 11 | None | 24 GB |
+
+**It found two faults in what was written for this step, both mended**, each of which would
+have cost rented time:
+
+- the rule that no two devices use the same card took a card named twice for two devices,
+  and failed a run that was right. The rule is a function of its own now, and was tried by
+  itself on sixteen cases, right and wrong, here and with the Mac's older shell;
+- two of the script's messages had an apostrophe where the shell does not take one, and
+  the script did not parse at all.
+
+The chain with no card is new here: 126 seconds on the CPU's kernels where the card takes
+89.
+
+### What the scripts do now
+
+- **`pack.sh` packs a chain whole.** With every segment taken, the tar file also has the
+  chain's commitment and the run's statement, public values and chain proof, so the
+  prover's own command can prove the chain there. Nothing else of it changed.
+- **`DEVICES=CUDA:0,CUDA:1 ./run.sh`** is the run for a machine with several cards. The
+  list is as the prover reads one. The stages are then `check build packs tests chain
+  collect`: the `measure` stage, one segment at a time three ways, was
+  [the rented card's](DEVICE_COLUMNS.md#step-6-measured-a-card-that-holds-a-proof) and is
+  left out unless asked for by name.
+- **One pack for the cards**, compiled for the oldest of those named, which is decision 6.
+- **The device's tests run on each device named**, each in processes of its own, before
+  anything is timed. Run as `CUDA:1`, they are the first test that a second card opens and
+  computes, bit for bit what the processor computes.
+- **The `chain` stage** proves the chain by the prover's own command, each time from no
+  proofs: with each device by itself, then with the list. `LISTS` names others, with spaces
+  between: `CUDA:0,CUDA:0,CUDA:1,CUDA:1` is two proofs at once on each of two cards, and
+  `CPU` no card. `CHAIN_ROUNDS` is how many times each, 2 unless said, and which goes first
+  changes each round. One chain is proved first and not counted. Every proof, the chain's
+  own among them, is held to the run's, byte for byte, and one that differs stops the run.
+- **The summary** has, for each list, the seconds of each round, how many chains that is
+  against one device by itself, which device proved how many segments, and what the host's
+  memory rose by.
+
+### How the second card is shown to be the one used
+
+A process cannot tell one card from another of the same kind by anything it computes, so
+this is watched from outside. While a chain is proved, `nvidia-smi` is asked four times a
+second what memory each card has in use. A card has held something of a proof's if that
+rose by 200 MiB or more. A chain's proofs raise it by gigabytes, 8 to 9 here, and a
+desktop's own use moves it by tens of MiB. Then:
+
+- a device by itself is to raise one card and no other;
+- no two devices are to raise the same card;
+- a list is to raise as many cards as it names devices.
+
+Any of these failing fails the stage, after every chain has been timed. `nvidia-smi` numbers
+the cards by their slots and the driver by its own order, which is the one in a device's
+name, so the summary gives `nvidia-smi`'s numbers and the rule is only that they differ.
+
+### Step 1's three conditions, which one card could not test
+
+- **A process that has a card open refuses another.** The test of a device by its number
+  now asks for the machine's other device too. Here the count refuses it, as before; on a
+  machine with two cards it is the refusal itself that is tested.
+- **The pack says which card it opened.** The same test already holds that to the number
+  named, and is run there as `CUDA:1`.
+- **The loader asks the driver for the card of the number.** The `chain` stage's watch is
+  what catches that.
+
+Each is to be removed in turn on the rented machine, by a script kept outside the
+repository with the other alteration scripts, and what catches it run: two builds of one
+test and one short run of the chain stage, some ten minutes.
+
+### The machine
+
+| | What | Why |
+| --- | --- | --- |
+| The cards | Two NVIDIA cards of 24 GB or more each, of one kind | A card of 24 GB holds every segment. Two A6000s on Lambda are $2.18 an hour, and one A6000 is the card every figure so far was measured on |
+| The image | NVIDIA's driver and the CUDA toolkit | As for one card: tinygrad writes the kernels with NVRTC. Lambda's own image has both |
+| Host memory | 64 GB or more | Two of the largest segments at once held 47 GB of this machine's 60 |
+| Processor | What comes with the cards, and its threads written down | Each proof at work gets an equal part of them. The rented card's machine had 14 threads |
+| Programs, network | As for one card | `run.sh check` says what is missing, and installs nothing |
+| Disk | 25 GB | The tar file, its contents, two builds, two packs and a copy of the run |
+
+### There
+
+```text
+tar -xf tinystark-card-run.tar && cd tinystark-card-run
+DEVICES=CUDA:0,CUDA:1 \
+  LISTS="CUDA:0 CUDA:1 CUDA:0,CUDA:1 CUDA:0,CUDA:0 CUDA:0,CUDA:0,CUDA:1,CUDA:1 CPU" \
+  CHAIN_ROUNDS=3 ./run.sh
+```
+
+| What the lists are for | |
+| --- | --- |
+| `CUDA:0`, `CUDA:1` | The chain in turn on each card: the figure two cards are held against, and that each name is a card of its own |
+| `CUDA:0,CUDA:1` | The step: two cards at once. The estimate is 1.85 times the chains |
+| `CUDA:0,CUDA:0` | One card with two proofs at once, by the prover's command: it was 1.6 times the proofs by the harness |
+| `CUDA:0,CUDA:0,CUDA:1,CUDA:1` | Two proofs at once on each of two cards: whether sharing and two cards add up, which is [decision 5](#decisions-for-the-owner)'s figure for a machine like this |
+| `CPU` | The chain with no card, for what the cards are worth on this machine |
+
+By this machine's timings a chain is a minute to a minute and a half, so the six lists
+three times each are under half an hour, after some twenty minutes of building, packs and
+tests. With the three alterations the whole is about an hour.
+
+**What the step is done with:** the tests passing as `CUDA:1`; every proof of every chain
+the run's own; each device a card of its own by the watch; the chain's seconds on one card
+and on two; and the three alterations caught.
+
+**The owner's part**, as for the rented card: renting the machine, its entry and key for
+`ssh` on this one, and stopping it at the end. Nothing is installed there without asking.
 
 ## Decisions for the owner
 

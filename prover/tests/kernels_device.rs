@@ -1846,6 +1846,28 @@ fn a_device_is_opened_by_its_number_and_one_the_machine_lacks_is_refused() {
         assert!(refused.contains("METAL:4096"), "{refused}");
         assert!(refused.contains("one GPU"), "{refused}");
     }
+    // Nor is another of the machine's devices opened by a process that has
+    // one. On a machine with one device its number is one the machine has
+    // not, and the count refuses it; on a machine with more, it is refused
+    // because a process has one card, which is the test of that refusal.
+    let other = usize::from(number() == 0);
+    let refused = match cpu_pack().attach_device(&device_pack(), other) {
+        Ok(()) => panic!(
+            "a process with {DEVICE}:{} open opened {DEVICE}:{other}",
+            number()
+        ),
+        Err(why) => why,
+    };
+    assert!(refused.contains(&format!("{DEVICE}:{other}")), "{refused}");
+    if DEVICE == "CUDA" {
+        let has_one = format!("this process has CUDA:{} open", number());
+        assert!(
+            refused.contains("numbered from 0") || refused.contains(&has_one),
+            "{refused}"
+        );
+    } else {
+        assert!(refused.contains("one GPU"), "{refused}");
+    }
     // What was refused is not what the process is left with: the device
     // it had is still the one it has, and still computes.
     let mut again = cpu_pack();

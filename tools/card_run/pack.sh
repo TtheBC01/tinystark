@@ -1,7 +1,8 @@
 #!/bin/bash
 # Packs what another machine needs to time a model's proofs on its device, into one tar file:
-# SmolLM2's on a rented card that holds them, step 6 of docs/DEVICE_COLUMNS.md, or a model
-# that is one directory, for the GPU of a Mac, step 5.6 of docs/METAL_ONE_MEMORY.md.
+# SmolLM2's on a rented card that holds them, step 6 of docs/DEVICE_COLUMNS.md, or on a
+# machine with several cards, step 4 of docs/MULTI_GPU.md, or a model that is one directory,
+# for the GPU of a Mac, step 5.6 of docs/METAL_ONE_MEMORY.md.
 #
 #   tools/card_run/pack.sh [OUT.tar]
 #   MODEL=... RUN=... PROOF=... STRUCTURES=... tools/card_run/pack.sh [OUT.tar]
@@ -19,7 +20,8 @@
 #   CHAIN     a chain's directory, with model/segments and run0/segments
 #   HARNESS   the harness's crate
 #   STRUCTURES  the model's constraint structures, as `tinystark-prover symbols` printed them
-#   SEGMENTS  the segments to take, by number; all of them unless given
+#   SEGMENTS  the segments to take, by number; all of them unless given. With all of them
+#             the chain is packed whole, which run.sh's chain stage needs
 # Or, for a model that is not a chain, which is packed as a chain of one segment, 0:
 #   MODEL     the model's directory, with model.json. A kernel pack in it is left behind: a
 #             pack is written for the machine that runs
@@ -86,6 +88,17 @@ else
       cp -r "$CHAIN/$part/segments/$segment" "$B/data/$part/segments/"
     done
   done
+  # A chain with every segment is packed whole, with what is the chain's own: its
+  # commitment, and the run's statement, its public values and its chain proof. Then the
+  # prover's own command proves it there, which is run.sh's chain stage, for several devices.
+  if [ "$(ls "$B/data/model/segments" | tr '\n' ' ')" = "$(ls "$CHAIN/model/segments" | tr '\n' ' ')" ]; then
+    cp "$CHAIN/model/commitment.json" "$B/data/model/"
+    for part in "$CHAIN"/run0/*; do
+      [ -d "$part" ] || cp "$part" "$B/data/run0/"
+    done
+    [ -f "$B/data/run0/proof.bin" ] || { echo "the chain's run has no chain proof: $CHAIN/run0/proof.bin" >&2; exit 1; }
+    echo "the chain is packed whole"
+  fi
 fi
 cp "$STRUCTURES" "$B/data/structures.json"
 cp "$REPO/tools/card_run/run.sh" "$REPO/tools/card_run/summarize.py" "$B/"

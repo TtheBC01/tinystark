@@ -3824,6 +3824,34 @@ Measured on 2027-01-01. The tables are in `docs/MULTI_GPU.md`.
 - **Not measured**: two at once of the chain's two largest segments on the processor, which
   would want some 50 GB of the machine's 60; a processor of more cores; two cards.
 
+## Several cards, step 4, prepared
+
+On 2027-01-01. Nothing is measured on two cards. What is in `docs/MULTI_GPU.md` is what is
+taken and run; this is what was found while writing it.
+
+- **Nothing a process computes tells two cards of a kind apart.** The loader keeps the
+  number it was asked for, so a loader that opened the first card whatever it was asked
+  would pass every test in the repository on two cards. What can tell is outside the
+  process: which card's memory rose. So the proof that `CUDA:1` is the second card is the
+  card run's, and not a test's.
+- **`nvidia-smi` and the driver do not number the cards alike**, or need not: `nvidia-smi`
+  goes by the slots, the driver by an order of its own unless told otherwise. The watch
+  does not hold a device's number to `nvidia-smi`'s. It holds that two names are two cards.
+- **The refusal of a second card had no test that could reach it**, and step 1's report
+  said so only of the alteration. The test of a device by its number now asks for the other
+  device as well. On one card that is refused by the count, as the number 4096 is, so here
+  the new lines test nothing new; on two it is the refusal.
+- **My first rule for the cards was wrong, and the trial showed it.** It took the text of a
+  list for a device's name, so a card named twice was a second device on the first one's
+  card. Tried by itself since, on cases that are right and cases that are wrong.
+- **A chain with no card is 126 seconds here** on the CPU's kernels, against 89 through the
+  card. It was not measured before as a chain by the prover's command.
+- **The host's memory in use rose by 19 GB for the chain in turn and 39 GB two at once**,
+  by `free`, which is the figure a machine with four proofs at once has to have room for
+  twice over.
+- **Not tried here, because it cannot be**: any list that names two cards. The rule for
+  them was tried on made-up readings, and the stage on one card.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),

@@ -1,13 +1,15 @@
 """What run.sh's measurements say, as a table to read and as rows for
 docs/measurements/tinygrad_backend.jsonl: a model's proofs through a device, on the CPU's
 kernels and on the SIMD backend (step 6 of docs/DEVICE_COLUMNS.md, and step 5.6 of
-docs/METAL_ONE_MEMORY.md).
+docs/METAL_ONE_MEMORY.md), and a chain proved by the prover's own command on each of
+several devices and on all of them at once (step 4 of docs/MULTI_GPU.md).
 
     python3 summarize.py results > results/summary.txt
 
 It reads the harness's own output for each proof, results/<segment>-<way>-<round>.txt,
-results/proofs.txt, and the two packs' manifests if run.sh left them there, and writes
-results/rows.jsonl beside them. It needs nothing but Python.
+results/proofs.txt, the two packs' manifests if run.sh left them there, and results/chain.txt
+with what the prover printed each time, and writes results/rows.jsonl beside them. It needs
+nothing but Python.
 """
 
 from __future__ import annotations
@@ -120,6 +122,91 @@ def cell(took: float | None) -> str:
     return "-" if took is None else f"{took:.2f}"
 
 
+def chains(results: Path) -> list[dict]:
+    """What run.sh's chain stage wrote: for each device or list of devices the chain was
+    proved with, in the order they were first proved, each round's seconds and proofs, the
+    cards whose memory rose, and which device proved how many segments."""
+    written = results / "chain.txt"
+    by_list: dict[str, dict] = {}
+    for line in written.read_text().splitlines() if written.exists() else []:
+        said = dict(field.split("=", 1) for field in line.split() if "=" in field)
+        if "list" not in said:
+            continue
+        of = by_list.setdefault(
+            said["list"],
+            {
+                "devices": said["list"],
+                "seconds": [],
+                "proofs": 0,
+                "proofs_the_runs_own": 0,
+                "failed": 0,
+                "cards": [],
+                "cards_whose_memory_rose": [],
+                "most_a_cards_memory_rose_mib": {},
+                "most_the_hosts_memory_rose_gigabytes": None,
+                "segments_proved_on": {},
+            },
+        )
+        of["seconds"].append(float(said["seconds"]))
+        of["proofs"] += int(said["of"])
+        of["proofs_the_runs_own"] += int(said["same"])
+        of["failed"] += said["status"] != "0"
+        of["cards"].append(said.get("cards", "unwatched"))
+        used = sorted(int(card) for card in said.get("used", "").split(",") if card)
+        if used not in of["cards_whose_memory_rose"]:
+            of["cards_whose_memory_rose"].append(used)
+        for card in said.get("rose", "").split(","):
+            if card:
+                number, rose = card.split(":")
+                most = of["most_a_cards_memory_rose_mib"]
+                most[number] = max(most.get(number, 0), int(rose))
+        if said.get("host"):
+            held = of["most_the_hosts_memory_rose_gigabytes"]
+            of["most_the_hosts_memory_rose_gigabytes"] = max(held or 0.0, float(said["host"]))
+        # Which device proved each segment: the prover says so where it hands them out.
+        printed = results / said.get("out", "")
+        if said.get("out") and printed.exists():
+            on: dict[str, int] = {}
+            for device in re.findall(r"^segment \d+ of \d+ proved on (\S+)", printed.read_text(), re.M):
+                on[device] = on.get(device, 0) + 1
+            if on:
+                of["segments_proved_on"] = on
+    return list(by_list.values())
+
+
+def say_chains(chained: list[dict]) -> None:
+    alone = next((of for of in chained if "," not in of["devices"]), chained[0])
+    base = statistics.median(alone["seconds"])
+    print("A chain by the prover's own command, each time from no proofs:")
+    print(f"  against {alone['devices']} is that one's seconds over these: the chains made in the same time.")
+    for of in chained:
+        middle = statistics.median(of["seconds"])
+        print(f"  with {of['devices']}")
+        print(
+            f"    seconds, each round        {', '.join(f'{took:.1f}' for took in of['seconds'])}  "
+            f"({middle:.1f}), against {alone['devices']} {base / middle:.2f}"
+        )
+        print(
+            f"    proofs the run's own       {of['proofs_the_runs_own']} of {of['proofs']}"
+            + (f"; THE COMMAND FAILED {of['failed']} times" if of["failed"] else "")
+        )
+        if any(cards != "unwatched" for cards in of["cards"]):
+            rose = ", ".join(
+                f"card {number} {mib / 1024:.1f} GB" for number, mib in sorted(of["most_a_cards_memory_rose_mib"].items())
+            )
+            used = " and ".join(
+                (", ".join(str(card) for card in cards) or "none") for cards in of["cards_whose_memory_rose"]
+            )
+            wrong = "" if all(cards == "right" for cards in of["cards"]) else "  NOT THE CARDS NAMED"
+            print(f"    cards whose memory rose    {used}, by nvidia-smi's numbers; at the most: {rose}{wrong}")
+        if of["segments_proved_on"]:
+            on = ", ".join(f"{device} {count}" for device, count in sorted(of["segments_proved_on"].items()))
+            print(f"    segments proved on         {on}, in the last round")
+        if of["most_the_hosts_memory_rose_gigabytes"] is not None:
+            print(f"    host memory, the most more {of['most_the_hosts_memory_rose_gigabytes']:.1f} GB")
+    print()
+
+
 def main(results: Path) -> None:
     machine = (results / "machine.txt").read_text() if (results / "machine.txt").exists() else ""
     runs: dict[str, dict[str, list[str]]] = {}
@@ -128,16 +215,29 @@ def main(results: Path) -> None:
         # Round 0 is the one that is not measured: the kernels are compiled in it.
         if found and found.group(3) != "0":
             runs.setdefault(found.group(1), {}).setdefault(found.group(2), []).append(path.read_text())
-    if not runs:
+    chained = chains(results)
+    if not runs and not chained:
         sys.exit(f"no measurements in {results}")
-    proofs = (results / "proofs.txt").read_text().split("\n") if (results / "proofs.txt").exists() else []
-    measured = [line for line in proofs if line.strip() and line.split()[2] != "0"]
-    same = [line for line in measured if line.split()[3:4] == ["same"]]
-
     print("A model's proofs on a device, as run.sh measured them\n")
     print(machine)
-    print(f"proofs made: {len(measured)}; the same bytes as the run's own: {len(same)}")
-    for line in measured:
+    lines = measured(results, runs, machine) if runs else []
+    if chained:
+        if runs:
+            print()
+        say_chains(chained)
+        note = "a chain by the prover's own command on each device and on several at once, as tools/card_run measured it"
+        lines.append(json.dumps({"note": note, "machine": machine, "chains": chained}))
+    (results / "rows.jsonl").write_text("\n".join(lines) + "\n")
+
+
+def measured(results: Path, runs: dict[str, dict[str, list[str]]], machine: str) -> list[str]:
+    """The proofs of each segment, one at a time: what is printed of them, and their rows."""
+    proofs = (results / "proofs.txt").read_text().split("\n") if (results / "proofs.txt").exists() else []
+    made = [line for line in proofs if line.strip() and line.split()[2] != "0"]
+    same = [line for line in made if line.split()[3:4] == ["same"]]
+
+    print(f"proofs made: {len(made)}; the same bytes as the run's own: {len(same)}")
+    for line in made:
         if line not in same:
             print(f"  NOT THE SAME: {line}")
     print()
@@ -251,7 +351,7 @@ def main(results: Path) -> None:
         if packs:
             row["kernels_by_operation"] = packs
         lines.append(json.dumps(row))
-    (results / "rows.jsonl").write_text("\n".join(lines) + "\n")
+    return lines
 
 
 if __name__ == "__main__":
