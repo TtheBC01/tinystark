@@ -11,7 +11,9 @@ threads it chose built. [Step 4 is measured](#step-4-measured-two-cards) on a re
 with two cards: the chain takes 49 seconds on two where 81 on one, and 30 with two proofs at
 once on each. Every step is done, and [decision 5](#decisions-for-the-owner) is made: more
 than one proof on a card stays a device named twice, and the documentation says when it
-pays.
+pays. [Laya's decision model](#laya-on-the-two-cards) was timed on the same machine every
+way the prover has: 579 seconds on the SIMD backend, 453 through one card, 273 through two,
+and 172 with two proofs at once on each.
 It follows [the measurement on a rented card](DEVICE_COLUMNS.md#step-6-measured-a-card-that-holds-a-proof),
 whose figures it uses.
 
@@ -782,6 +784,48 @@ the chains, and named twice each 2.67. On the 10 GB card it loses a fifth. *Reco
 as after step 3 and with more reason to write it down: it stays what it is, a device named
 twice and never done unasked, and the documentation says that a card which holds two of
 the model's proofs is worth naming twice, with both figures.
+
+## Laya on the two cards
+
+On 2027-01-01, on the same rented machine as step 4, at the owner's asking: Laya's decision
+model at 512 tokens, every way the prover has. One inference, a yes-or-no question of 95
+tokens through the padded model, which is a chain of 31 segments and so 32 proofs with the
+chain's own. Proved by the prover's own command, each time from no proofs, under the draft
+parameters, by the prover of commit `4cb7132`.
+
+**Every way made the same 32 proofs, byte for byte**, nine chains in all, held to the first,
+which the verifier accepts.
+
+| The chain with | Proofs at once | Seconds | Against the SIMD backend | Against one card | A card's memory rose by | The host's memory rose by |
+| --- | --- | --- | --- | --- | --- | --- |
+| The SIMD backend, the processor | 1 | 578.5 | 1.0 | | | 30 GB |
+| The tinygrad backend's CPU kernels | 1 | 643.9 | 0.90 | | | 30 GB |
+| One card, `CUDA:0` | 1 | 452.7, 452.0 | 1.28 | 1.0 | 20 GB | 12 to 14 GB |
+| Two cards, `CUDA:0,CUDA:1` | 2 | 276.9, 268.8 | 2.12 | **1.66** | 20 GB each | 20 to 21 GB |
+| Two cards, each named twice | 4 | 172.6, 172.1 | **3.36** | 2.62 | 40 GB each | 46 to 49 GB |
+| The SIMD backend, two at once, `CPU,CPU` | 2 | 476.5 | 1.21 | | | 56 GB |
+
+Where a way has two rounds, its figure is the middle of them. The others have one.
+
+- **Two cards are 1.66 times one card**, which is SmolLM2's 1.65 again, on a model of three
+  times the segments and five times the seconds.
+- **Two proofs at once on each of two cards are 3.36 times the SIMD backend**: under three
+  minutes for a proof that takes the processor under ten.
+- **One card by itself is 1.28 times the SIMD backend.** Most of what the cards gain here
+  is in proofs made side by side, and the processor by itself gains less from that: two at
+  once on the SIMD backend are 1.21 times one, where two cards are 1.66 times one card.
+- **Two of this model's proofs fit a card of 48 GB, and a third would not.** A card's
+  memory rose by 20 GB with one proof on it and 40 GB with two.
+- **The CPU's kernels are a tenth slower than the SIMD backend**, as they have been.
+- **The host's memory is less through a card**: 12 to 14 GB in turn where the processor's
+  ways take 30, since the columns are the card's.
+
+**What it is not.** One question, one or two rounds, one machine. The model's own inference
+is not what is timed: the chain was run there in 56 seconds, writing 20 GB of witnesses,
+and that is apart from every figure above. The chain was set up anew there, in 57 seconds:
+the one kept on the development machine was set up by the arithmetizer of before,
+`tinystark-air/m26`, which this prover refuses. Nothing of the repository changed for this
+measurement, and its two scripts are kept outside it with the results.
 
 ## Decisions for the owner
 

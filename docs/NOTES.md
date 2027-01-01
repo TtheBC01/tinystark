@@ -3884,6 +3884,30 @@ On 2027-01-01, on a rented machine with two cards. The table is in `docs/MULTI_G
   started it. It ended when the run did, which is what a wait on a file does, and the run
   did not depend on it. The second wait was on a file.
 
+## Laya on the two cards
+
+On 2027-01-01, on the rented machine of step 4. The table is in `docs/MULTI_GPU.md`.
+
+- **The chain kept for Laya does not prove any more.** Its commitments say
+  `tinystark-air/m26` and the prover needs `tinystark-air/m27`: "this verifier needs". It
+  was set up on 2026-12-22. The model's files were not tried with a new setup in place; the
+  chain was made again from the saved quantization, which is what the tool does each time.
+- **The kept runs had no witnesses**, only their public values and chain proofs, so there
+  was nothing to time with. A run's witnesses for this model are 20 GB, which is why they
+  were not kept, and why they were made on the rented machine and not sent to it.
+- **The witnesses were linked and not copied** for each chain timed: a proof is a new file
+  beside them, and 20 GB is not copied for each of nine chains.
+- **I expected the SIMD backend to take some fifteen minutes and it took under ten.** The
+  figure I had was this machine's, 940 seconds on sixteen threads in December, by the
+  Python tool and an older prover.
+- **Two cards against one came out the same for two models**, 1.65 and 1.66 times, whose
+  chains are ten segments and thirty-one. With two points that is an observation and not
+  a rule.
+- **A card's worth by itself is smaller than I would have said**: 1.28 times the SIMD
+  backend for this model in turn. What is left on the host is most of a proof.
+- **Not measured**: several questions under one commitment, which the prover also hands
+  out; the CPU's kernels two at once; a second round of the processor's ways.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),
