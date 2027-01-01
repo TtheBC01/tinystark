@@ -1404,7 +1404,9 @@ st.prove(model, witness, model_dir, run_dir, backend="tinygrad", device="CUDA")
   `tuple(f"CUDA:{i}" for i in range(Device["CUDA"].count()))`. A chain's segments are then
   proved as many at once as there are names, each in a process of the prover's own with one
   device. A prover run by hand takes `TINYSTARK_DEVICE=CUDA:0,CUDA:1`. The proofs are the
-  same bytes: [several cards at once](MULTI_GPU.md).
+  same bytes: [several cards at once](MULTI_GPU.md). On two cards of 48 GB SmolLM2's chain
+  took 49 seconds where one card took 81:
+  [the measurement](MULTI_GPU.md#step-4-measured-two-cards).
 - **Setup writes the card's kernels** beside the CPU's, into `model_dir/kernels/cuda`. That
   needs NVRTC, the CUDA toolkit's compiler, which tinygrad's own CUDA device needs too. Where
   it is missing, setup says so and writes nothing.

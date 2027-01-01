@@ -7,9 +7,10 @@ Status on 2027-01-01: **approved by the owner as drafted, with each recommended
 [decision](#decisions-for-the-owner).** Steps [1](#step-1-built-a-card-by-its-number) and
 [2](#step-2-built-the-handing-out) are built and
 [step 3 is measured](#step-3-measured-several-at-once-on-this-machine), with the rule for
-threads it chose built. Step 4, two cards on a rented machine, is
-[prepared](#step-4-prepared-what-to-take-and-what-to-run) and not run: it waits on the
-rental. [Decision 5](#decisions-for-the-owner) is the owner's to make now.
+threads it chose built. [Step 4 is measured](#step-4-measured-two-cards) on a rented machine
+with two cards: the chain takes 49 seconds on two where 81 on one, and 30 with two proofs at
+once on each. Every step is done. [Decision 5](#decisions-for-the-owner) is the owner's to
+make.
 It follows [the measurement on a rented card](DEVICE_COLUMNS.md#step-6-measured-a-card-that-holds-a-proof),
 whose figures it uses.
 
@@ -24,6 +25,9 @@ whose figures it uses.
   Asked to prove a chain on several devices, it starts one process of itself for each proof,
   each with one card. Nothing about what is proved changes, nor any constraint, commitment,
   file format or the verifier, and every proof is the same bytes as today.
+- **What it gains, measured since this was written:** on two A6000s SmolLM2's chain takes
+  49 seconds where one card takes 81, and 30 with two proofs at once on each card:
+  [step 4](#step-4-measured-two-cards). What follows is what was known before.
 - **What it may gain.** Not known for two cards: no machine with two has been run. SmolLM2's
   chain took 63 seconds through one card, one segment after another. With nothing of the
   host's in the way, two cards would halve that and four would bring it to the longest
@@ -123,7 +127,8 @@ the same size, two rounds, every proof the run's own bytes:
   away. By these figures a middle segment on a card of its own with half the threads is
   5.2 seconds where 4.8, and two cards are near 1.85 times the proofs. That is an estimate
   from one card: the memory the copies go through is shared too, and was not measured
-  apart.
+  apart. (Measured since: [1.65 times](#step-4-measured-two-cards). This reading was wrong,
+  and most of the slowdown is the host's.)
 
 ## The design
 
@@ -197,7 +202,7 @@ before and after.
 | 1 | **A card by its number.** The loader opens the card named; the names in Python and to the prover; the refusals. [Built](#step-1-built-a-card-by-its-number) | Every test passes as today with `CUDA` and with `CUDA:0`; `CUDA:1` is refused on this machine with the count in the message; `METAL:1` and `CPU:1` are refused. Proofs the same bytes, a proof's time unchanged |
 | 2 | **The handing out**, with devices named several times. The list, the order, the processes, the failure of one. [Built](#step-2-built-the-handing-out) | A chain proved on `CPU,CPU` and on `CUDA:0,CUDA:0` is the same bytes as proved in turn; a process made to fail fails the command and leaves no chain proof; a rerun goes on where it stopped. The CPU's tests light enough for CI |
 | 3 | **Measured here.** Two at once on the 3080 with the shares of its memory, and the threads for each process. [Measured](#step-3-measured-several-at-once-on-this-machine) | A table, and the thread rule chosen from it |
-| 4 | **Two cards**, on a rented machine. SmolLM2's chain on one card and on two, by `tools/card_run` with a device list. [Prepared](#step-4-prepared-what-to-take-and-what-to-run) | That the second card is the one used, every proof the same bytes, and the chain's seconds on one and two |
+| 4 | **Two cards**, on a rented machine. SmolLM2's chain on one card and on two, by `tools/card_run` with a device list. [Prepared](#step-4-prepared-what-to-take-and-what-to-run), and [measured](#step-4-measured-two-cards) | That the second card is the one used, every proof the same bytes, and the chain's seconds on one and two |
 
 ### Tests
 
@@ -302,7 +307,8 @@ and the two that are a Mac's on the iMac. The unaltered copies passed first.
 **What is not tested, and cannot be on a machine with one card:**
 
 - **That `CUDA:1` opens the second card.** Every test here that names a second card is of its
-  refusal. Step 4 is where it is opened.
+  refusal. Step 4 is where it is opened. ([It was](#step-4-measured-two-cards), and the
+  three conditions above that one card could not test are caught there.)
 - **The refusal of a second card by a process that has one.** With one card, the count
   refuses first.
 - **A pack compiled for the second card's capability** where the cards differ.
@@ -696,6 +702,86 @@ and on two; and the three alterations caught.
 **The owner's part**, as for the rented card: renting the machine, its entry and key for
 `ssh` on this one, and stopping it at the end. Nothing is installed there without asking.
 
+## Step 4, measured: two cards
+
+On 2027-01-01, on a rented machine: two NVIDIA RTX A6000 of 48 GB, an AMD EPYC-Rome
+processor with 28 threads, 196 GB of memory, by the tar file packed from commit `4cb7132`
+with nothing uncommitted. SmolLM2's chain of ten segments, one reply, under the draft
+parameters, proved by the prover's own command each time from no proofs. The machine was
+rented for 65 minutes.
+
+**Every proof was the run's own, byte for byte**: 32 chains that count, 352 proofs, the
+chain's own among them, whatever the list.
+
+**The second card is a card of its own.** With `CUDA:0` the memory of one card rose by
+17 GB and the other's by 4 MiB; with `CUDA:1` it was the other card, every round; with both
+named, both rose. The device's tests passed on each card, run as `CUDA:0` and as `CUDA:1`:
+79 on each.
+
+**The chain's seconds**, each round and the middle one, and how many chains that is
+against one card:
+
+| The chain with | Proofs at once | Threads each | Seconds | The middle | Against one card | The host's memory rose by |
+| --- | --- | --- | --- | --- | --- | --- |
+| `CUDA:0` | 1 | 28 | 81.5, 79.8, 81.7 | 81.5 | 1.0 | 17 GB |
+| `CUDA:1` | 1 | 28 | 81.3, 81.7, 81.1 | 81.3 | 1.0 | 17 GB |
+| `CUDA:0,CUDA:1`, **two cards** | 2 | 14 | 49.0, 48.5, 49.3, 50.1, 49.4 | 49.3 | **1.65** | 17 GB |
+| `CUDA:0,CUDA:0`, one card twice | 2 | 14 | 51.0, 51.7, 51.6 | 51.6 | 1.58 | 18 GB |
+| `CUDA:0,CUDA:0,CUDA:1,CUDA:1` | 4 | 7 | 30.3, 31.1, 29.8, 30.5, 31.3 | 30.5 | **2.67** | 27 GB |
+| Three times each card | 6 | 4 | 28.5, 28.6 | 28.6 | 2.85 | 37 GB |
+| `CPU`, no card | 1 | 28 | 94.0, 96.2, 90.1 | 94.0 | 0.87 | 26 GB |
+| `CPU,CPU` | 2 | 14 | 76.6, 77.8 | 77.2 | 1.06 | 42 GB |
+| `CPU,CPU,CPU,CPU` | 4 | 7 | 64.1, 63.8 | 64.0 | 1.27 | 70 GB |
+
+And with every thread given to each proof, `RAYON_NUM_THREADS=28`, in place of the rule's
+equal parts: two cards 48.6 and 48.1 seconds, and two proofs on each of two cards 31.4 and
+30.1. No different.
+
+**What it says.**
+
+- **Two cards are 1.65 times the chains, not the 1.85 estimated.** The chain takes 49
+  seconds where it took 81.
+- **A second card is worth little more than a second proof on the first.** One card with
+  two proofs at once is 1.58 times. The plan read the rented card's figures as saying that
+  most of what two at once lose is the card's, which a second card takes away. It is not:
+  nearly all of it is the host's, which two cards share as two proofs on one card do. The
+  plan's other reading was the right one: if the slowdown is all the processor's, 1.6
+  times.
+- **It is not the count of threads.** Every thread to each proof is no quicker and no
+  slower than an equal part, here as on the rented card before. What of the host two proofs
+  are in each other's way for was not measured: its memory, through which 3 to 6 GB go to a
+  card and up to 13 GB of hashes come back for each proof, is one thing they share.
+- **Sharing and two cards do add up**: two proofs on each of two cards are 2.67 times the
+  chains, 30 seconds for a chain. A third on each adds little, 2.85 times, and the chain
+  cannot be shorter than its longest proof.
+- **The cards are worth more at once than in turn.** In turn, a card makes 94 seconds 81.
+  Four at once, the processor by itself takes 64 and the two cards 30.
+- **The processor handed out is not nothing**: four at once on the CPU's kernels are 1.47
+  times the chains of one at a time, on 28 threads, for 70 GB of memory.
+
+**Step 1's three conditions that one card could not test** were each removed in turn on
+the rented machine, and all three are caught:
+
+| Removed | Caught by |
+| --- | --- |
+| The refusal of a second card by a process that has one open | The test of a device by its number, run as `CUDA:0`: "a process with CUDA:0 open opened CUDA:1" |
+| That the pack says which card it opened, and not always 0 | The same test, run as `CUDA:1`: the pack said 0 |
+| That the loader asks the driver for the card of the number, and not always the first | The chain stage's watch: "with CUDA:1 the cards whose memory rose are: 0" |
+
+The source was put back and the prover built from it again before anything else was timed.
+
+**What was not measured.** A machine with more than two cards, or with cards of two kinds.
+Which part of the host two proofs at once share to their cost. Each list two to five
+rounds, on one model and one rented machine. A card newer than `sm_86` has still not run a
+pack.
+
+**For [decision 5](#decisions-for-the-owner)**, more than one proof on a card, for users.
+On this machine it is the larger part of the gain: two cards named once each are 1.65 times
+the chains, and named twice each 2.67. On the 10 GB card it loses a fifth. *Recommended*,
+as after step 3 and with more reason to write it down: it stays what it is, a device named
+twice and never done unasked, and the documentation says that a card which holds two of
+the model's proofs is worth naming twice, with both figures.
+
 ## Decisions for the owner
 
 The owner approved the plan on 2026-12-31 with what is recommended in each: 1, 2, 3 and 6
@@ -731,12 +817,14 @@ after step 3; 7, the rental for step 4, when step 3 is done.
    No machine with two kinds has been run, and none is planned.
 7. **The rental for step 4.** Two A6000s on Lambda are $2.18 an hour, and the run is an
    hour or two. Without it the second card is untested, and the plan's gain is unmeasured.
+   (Rented on 2027-01-01, for 65 minutes.)
 
 ## Risks and things not known
 
 - **The processor may be the limit.** Every proof's part on the host takes every thread it
   is given, and two proofs at once share them. Two cards may give well under twice the
   proofs. Step 3 measures the processor's share on this machine, and step 4 the whole.
+  (The host is the limit: 1.65 times for two cards, by step 4.)
 - **Host memory adds up.** The argmax segment keeps 14 GB of host memory through a card
   that holds it, and on a card too small for it, as here, 16. Four such at once is a large
   machine's.

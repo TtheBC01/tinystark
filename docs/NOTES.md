@@ -3852,6 +3852,38 @@ taken and run; this is what was found while writing it.
 - **Not tried here, because it cannot be**: any list that names two cards. The rule for
   them was tried on made-up readings, and the stage on one card.
 
+## Several cards, step 4, measured
+
+On 2027-01-01, on a rented machine with two cards. The table is in `docs/MULTI_GPU.md`.
+
+- **I estimated 1.85 times for two cards and it is 1.65.** The estimate took the rented
+  card's figures to say that two proofs at once lose mostly to the card. They lose mostly
+  to the host. One card with two proofs at once is 1.58 times, so the second card's own
+  worth over that is small.
+- **The plan had the right reading beside the wrong one**: "if all the processor's, 1.6
+  times". I chose between them on one experiment, two proofs on one card with all the
+  threads or half, which showed the count of threads does not matter, and took that to
+  mean the host does not. It means only that the count of threads does not.
+- **What of the host it is, is not known.** Not the threads. The copies to and from a card
+  go through the host's memory, and the hashes are the host's to keep; neither was
+  measured apart.
+- **The command takes longer than its proofs.** One card's chain is 81.5 seconds by the
+  command here, and the ten proofs added up were 63 seconds by the harness on the rented
+  card of the day before. That machine had half the threads, so the two are not one
+  measurement, and what the command spends outside the proofs was not measured on either.
+- **More proofs at once than cards is where the gain is on cards this size**: 2.67 times
+  with two on each, and 2.85 with three, by which point the longest proof is most of the
+  chain's time.
+- **`nvidia-smi` and the driver numbered the two cards alike here.** The rule did not need
+  them to.
+- **The first chain of the run took 259 seconds**, with the C compiler building the CPU's
+  kernels and the files read for the first time. It is the one that is not counted.
+- **My own summary said 1.67 first**, from three rounds, and the table says 1.65 from five.
+  Both are the middle round over the middle round.
+- **The wait for the run's end** was an `ssh` left attached to it, by a slip in how I
+  started it. It ended when the run did, which is what a wait on a file does, and the run
+  did not depend on it. The second wait was on a file.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),
