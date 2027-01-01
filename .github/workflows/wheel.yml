@@ -17,6 +17,10 @@ env:
   CARGO_INCREMENTAL: 0
   # Any processor from about 2015 on, in place of the one doing the build.
   RUSTFLAGS: -C target-cpu=x86-64-v3
+  # The image the wheel is built in, by its digest: the one whose C library is the oldest
+  # the wheel's name says it runs with, glibc 2.34. (quay.io/pypa/manylinux_2_34_x86_64 of
+  # 2027-01-01.)
+  MANYLINUX: quay.io/pypa/manylinux_2_34_x86_64@sha256:328bcf1949cac49372b2cafc23d91ff59801030b894fb8dc6382c87a459b2c84
 
 jobs:
   build:
@@ -32,8 +36,25 @@ jobs:
           version: 0.13.15
       - name: Install the toolchain rust-toolchain.toml pins
         run: rustup toolchain install && rustc --version
-      # The build fails if the prover needs a newer glibc than the name says.
-      - run: uv build --wheel -C build-args="--compatibility manylinux_2_34" -o dist
+      # Built in that image and not on the runner. The prover starts processes of itself,
+      # and Rust's library asks the C library for two functions of glibc 2.39 where the
+      # machine that builds has them: a prover built on the runner then needs 2.39 to
+      # start. Built where the C library is 2.34, it asks for them only if they are there.
+      # The runner's own toolchain and uv are used, lent to the image, so nothing is
+      # installed in it. The build fails if the prover needs a newer glibc than the name
+      # says.
+      - name: Build the wheel where the C library is the oldest its name allows
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp -e CARGO_HOME=/cargo -e RUSTUP_HOME=/rustup \
+            -e PATH=/cargo/bin:/usr/local/bin:/usr/bin:/bin \
+            -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL -e RUSTFLAGS \
+            -v "${CARGO_HOME:-$HOME/.cargo}":/cargo \
+            -v "$(rustup show home)":/rustup \
+            -v "$(readlink -f "$(command -v uv)")":/usr/local/bin/uv:ro \
+            -v "$PWD":/io -w /io \
+            "$MANYLINUX" \
+            sh -c 'ldd --version | head -1 && rustc --version && uv build --wheel -C build-args="--compatibility manylinux_2_34" -o dist'
       - name: The oldest Python and numpy allowed
         run: |
           uv venv --python 3.12 oldest

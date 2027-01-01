@@ -3908,6 +3908,27 @@ On 2027-01-01, on the rented machine of step 4. The table is in `docs/MULTI_GPU.
 - **Not measured**: several questions under one commitment, which the prover also hands
   out; the CPU's kernels two at once; a second round of the processor's ways.
 
+## Several cards, and the wheel
+
+On 2027-01-01, when the pull request's wheel did not build.
+
+- **The handing out made the wheel's prover need glibc 2.39**, and nothing here could have
+  shown it: the wheel is built in CI alone, and `main`'s prover started no process in the
+  default build. `std::process::Command` refers, weakly, to `pidfd_spawnp` and
+  `pidfd_getpid`. Where the building machine's C library has them, the reference carries
+  the version `GLIBC_2.39`.
+- **A weak symbol is not a weak version.** I expected the linker to mark the version as one
+  the program can start without, and a different linker to differ. Neither marks it:
+  `readelf -V` shows the need for `GLIBC_2.39` with no flag from rust-lld 21 and from GNU
+  ld 2.46 alike. I did not run such a prover on an older glibc to see it refused.
+- **Built where glibc is 2.34 the symbols have no version**, and the prover runs there and
+  on a newer one. Run in the image, it proved a model through a process of its own.
+- **The runner's toolchain works inside the image**, lent by mounting: Rust's and uv's
+  programs want an older C library than 2.34. So the image needs nothing installed and the
+  workflow fetches nothing new but the image.
+- **The step that tests the oldest Python stays on the runner.** tinygrad's CPU device
+  compiles with clang, which the runner has and the image has not.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),
