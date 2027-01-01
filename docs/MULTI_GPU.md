@@ -9,8 +9,9 @@ Status on 2027-01-01: **approved by the owner as drafted, with each recommended
 [step 3 is measured](#step-3-measured-several-at-once-on-this-machine), with the rule for
 threads it chose built. [Step 4 is measured](#step-4-measured-two-cards) on a rented machine
 with two cards: the chain takes 49 seconds on two where 81 on one, and 30 with two proofs at
-once on each. Every step is done. [Decision 5](#decisions-for-the-owner) is the owner's to
-make.
+once on each. Every step is done, and [decision 5](#decisions-for-the-owner) is made: more
+than one proof on a card stays a device named twice, and the documentation says when it
+pays.
 It follows [the measurement on a rented card](DEVICE_COLUMNS.md#step-6-measured-a-card-that-holds-a-proof),
 whose figures it uses.
 
@@ -786,7 +787,8 @@ the model's proofs is worth naming twice, with both figures.
 
 The owner approved the plan on 2026-12-31 with what is recommended in each: 1, 2, 3 and 6
 as recommended; 4, the tuple, with the line that builds it in the documentation; 5, decided
-after step 3; 7, the rental for step 4, when step 3 is done.
+after step 3; 7, the rental for step 4, when step 3 is done. Decision 5 was made on
+2027-01-01, after step 4.
 
 1. **The unit is a proof, not a column.** *Recommended.* Segments and runs are handed out
    whole. Spreading one proof's columns over cards is
@@ -811,6 +813,10 @@ after step 3; 7, the rental for step 4, when step 3 is done.
 5. **More than one proof on a card, for users.** *Recommended: decide after step 3.* It
    gave 1.6 times the proofs on the rented card. On a card that does not hold two proofs it
    may give nothing. The tests use it either way.
+   **Decided by the owner on 2027-01-01, as recommended after steps 3 and 4:** it stays
+   what it is, done only when a device is named twice and never unasked, and
+   [the documentation](TINYGRAD_BACKEND.md) says that a card which holds two of a model's
+   proofs is worth naming twice, with the figures of both machines. Nothing was built.
 6. **Cards of different kinds in one machine share one pack, compiled for the oldest.**
    *Recommended.* Every card loads it, by the rule the loader has today. A pack for each
    kind, each with the sizes that suit it, is a later change if anyone has such a machine.

@@ -1407,6 +1407,24 @@ st.prove(model, witness, model_dir, run_dir, backend="tinygrad", device="CUDA")
   same bytes: [several cards at once](MULTI_GPU.md). On two cards of 48 GB SmolLM2's chain
   took 49 seconds where one card took 81:
   [the measurement](MULTI_GPU.md#step-4-measured-two-cards).
+- **A card that holds two of a model's proofs is worth naming twice.** A device named twice
+  has two proofs at once, which share the card's memory: `("CUDA:0", "CUDA:0")` for one card,
+  `("CUDA:0", "CUDA:0", "CUDA:1", "CUDA:1")` for two. It is done only when asked for in this
+  way, and a device named once has one proof at a time.
+  - *Where it pays.* On cards of 48 GB, SmolLM2's chain took 52 seconds on one card named
+    twice where 81 named once, and 30 seconds on two cards each named twice where 49.
+    Three times each was 29: a chain is no shorter than its longest proof.
+  - *Where it loses.* On a card of 10 GB, which does not hold two of that model's proofs,
+    the chain took 105 seconds named twice where 89 named once. Each proof has its part of
+    the card for columns, what is free divided by the proofs less 2 GB each, and a proof
+    whose columns do not fit there moves them back to the host as it goes.
+  - *How to tell.* SmolLM2's largest segment keeps 17 GB of columns on a card at the most.
+    For another model, try both: the proofs are the same bytes either way, and only the
+    time differs.
+  - *What it costs the host.* Each proof at work has its own memory there too: that chain's
+    rose by 17 GB one at a time and 27 GB four at a time. The processor's threads are
+    divided equally among the proofs at work, unless `RAYON_NUM_THREADS` is set, which is
+    then every proof's.
 - **Setup writes the card's kernels** beside the CPU's, into `model_dir/kernels/cuda`. That
   needs NVRTC, the CUDA toolkit's compiler, which tinygrad's own CUDA device needs too. Where
   it is missing, setup says so and writes nothing.

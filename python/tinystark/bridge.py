@@ -320,9 +320,15 @@ class Prover:
     ``tuple(f"CUDA:{i}" for i in range(Device["CUDA"].count()))``. ``prove``
     then makes as many proofs at once as there are names, each in a process
     of the prover's own on one of the devices: a chain's segments, the
-    largest first, or a model's runs. A device named twice has two proofs at
-    once, which share its memory. The proofs are the same bytes as made in
-    turn. ``setup`` computes on the first device named.
+    largest first, or a model's runs. The proofs are the same bytes as made
+    in turn. ``setup`` computes on the first device named.
+
+    A device named twice has two proofs at once, which share its memory:
+    ``("CUDA:0", "CUDA:0")``. That is done only when a device is named more
+    than once. It is quicker on a card that holds two of the model's proofs
+    and slower on one that does not, where a proof moves columns back to the
+    host as it goes: try both, since the proofs are the same bytes either
+    way.
     """
 
     def __init__(
