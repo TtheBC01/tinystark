@@ -85,6 +85,9 @@ pub(super) const LANGUAGE: &str = "MTLB";
 /// Whether memory of the host's is lent to this device: its memory is the
 /// host's.
 pub(super) const LENDS: bool = true;
+/// Whether a machine may have several of this device, each named by its
+/// number: an Apple-silicon Mac has one GPU, which takes no number but 0.
+pub(super) const NUMBERED: bool = false;
 /// The file of a pack that holds them, one after another, as Python writes
 /// it: the manifest names it too.
 pub(super) const IMAGE_FILE: &str = "kernels.mtlb";
@@ -609,6 +612,24 @@ pub(super) fn device() -> Result<&'static Device, String> {
         .map_err(|why| why.clone())
 }
 
+/// What a process's columns may take of the memory Metal recommends a
+/// process use, where `sharers` processes share the GPU, this one among
+/// them: its part of the share that columns have.
+fn room(recommended: usize, sharers: usize) -> usize {
+    recommended / COLUMNS_SHARE / sharers.max(1)
+}
+
+/// The same, asked for by a number, as a card is: the Mac's one GPU is
+/// number 0, and any other is refused.
+pub(super) fn device_on(number: usize) -> Result<&'static Device, String> {
+    if number != 0 {
+        return Err(format!(
+            "{NAME}:{number}: a Mac has one GPU, which takes no number but 0"
+        ));
+    }
+    device()
+}
+
 impl Device {
     fn open() -> Result<Self, String> {
         let runtime = Runtime::open()?;
@@ -654,7 +675,7 @@ impl Device {
                 // and a column kept here is held twice while the host has
                 // its copy: the columns may take a part of what Metal
                 // recommends that left a proof of 14 GB room on a Mac of 24.
-                columns: resident::Registry::new(recommended / COLUMNS_SHARE)?,
+                columns: resident::Registry::new(room(recommended, crate::handout::sharers()?))?,
                 lent: BTreeSet::new(),
                 commands: RefCell::new(Commands::default()),
             }),
@@ -676,6 +697,11 @@ impl Device {
     /// The GPU's name, as Metal gives it.
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Which of the machine's GPUs it is: the one, 0.
+    pub(super) fn number(&self) -> usize {
+        0
     }
 
     /// Whether this Mac loads kernels compiled for `arch`: its GPU must be
@@ -1846,6 +1872,19 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
+
+    /// The columns of processes that share the GPU take, between them,
+    /// the part of the memory Metal recommends that one process's would.
+    #[test]
+    fn a_shared_gpus_room_is_a_part_of_the_columns_share() {
+        const GB: usize = 1 << 30;
+        assert_eq!(super::room(16 * GB, 1), 16 * GB / super::COLUMNS_SHARE);
+        assert_eq!(super::room(16 * GB, 2), 16 * GB / super::COLUMNS_SHARE / 2);
+        for sharers in 1..=8 {
+            assert!(sharers * super::room(16 * GB, sharers) <= super::room(16 * GB, 1));
+        }
+        assert_eq!(super::room(0, 3), 0);
+    }
 
     fn in_buffer(buffer: usize, offset: usize) -> Address {
         Address {

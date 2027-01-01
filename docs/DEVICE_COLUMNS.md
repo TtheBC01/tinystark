@@ -11,9 +11,9 @@ Status on 2026-12-26: **approved by the owner, with decision 6 changed to a meas
 [step 5](#step-5-built-a-tables-constraints-and-its-lookup-columns-on-the-card) are built:
 a commitment's columns are interpolated, extended and hashed on the card and left there; a
 column at a point, FRI's quotient and FRI's folds are made from them there; and a table's
-constraints are evaluated there and its lookup fractions made there. What is left is step
-6: a card that holds a proof, which is a measurement on a rented machine and builds
-nothing. It is [prepared](#step-6-prepared-what-to-take-and-what-to-run), and not run.**
+constraints are evaluated there and its lookup fractions made there. Step 6, a card that
+holds a proof, was [measured on a rented machine](#step-6-measured-a-card-that-holds-a-proof)
+on 2026-12-31 and built nothing. Every step of this plan is done.**
 
 ## The short version
 
@@ -33,8 +33,12 @@ nothing. It is [prepared](#step-6-prepared-what-to-take-and-what-to-run), and no
   on what is left on the host, which step 1 below measures before anything is built.
 - **What it gained on this machine**, measured as steps 3 to 5 were built: a proof of
   SmolLM2's three segments takes 15.5, 6.0 and 13.8 seconds through the card, against 18.1,
-  9.7 and 21.8 on the CPU's kernels, on a card too small for any of them. What a card that
-  holds a proof gains is step 6, and is not known.
+  9.7 and 21.8 on the CPU's kernels, on a card too small for any of them.
+- **What a card that holds a proof gains**, measured at step 6 on a rented card of 48 GB:
+  SmolLM2's whole chain of ten segments takes 63 seconds through the card, against 95 on
+  the SIMD backend and 110 on the CPU's kernels of the same machine, every proof the same
+  bytes. A proof there keeps a third to two thirds of the host memory it keeps on the
+  processor.
 - **This machine's card holds none of SmolLM2's three measured segments whole**, and a card of
   24 GB holds all three, with the hashes on the host: measured at step 1. The estimate this
   was first written with had the smallest fitting, and was wrong.
@@ -140,7 +144,7 @@ Each ends with its tests passing and a report, and none starts without the owner
 | 3 | **A commitment without a round trip.** Columns on the card, the budget and the moving out. Interpolate, extend and hash from columns on the card; fetch the hashes. **[Built](#step-3-built-a-commitment-without-a-round-trip)** | Whole proofs identical, with the budget unlimited and with it too small for anything. Timed |
 | 4 | **FRI and the quotients** from columns on the card, and a column at a point by the sums' kernels, with the point's weights made on the card: step 1 found them to be the host's largest part. **[Built](#step-4-built-what-follows-a-commitment-on-the-card)** | Whole proofs identical. Timed |
 | 5 | **The constraints and the lookup columns** from columns on the card. **[Built](#step-5-built-a-tables-constraints-and-its-lookup-columns-on-the-card)** | Whole proofs identical. Timed |
-| 6 | **A card that holds a proof.** The three segments on a rented machine, and the whole chain. **[Prepared](#step-6-prepared-what-to-take-and-what-to-run)**: not run | The timings, and what is still on the host |
+| 6 | **A card that holds a proof.** The three segments on a rented machine, and the whole chain. **[Prepared](#step-6-prepared-what-to-take-and-what-to-run)**, and **[measured](#step-6-measured-a-card-that-holds-a-proof)** | The timings, and what is still on the host |
 
 **The decision at step 1.** If most of what is left of a proof is the host's own work, a card
 cannot make the proof much faster whatever lives on it, and the step says so before the column
@@ -951,7 +955,7 @@ brackets, the same at step 4.
   for want of room is fetched unless the host has it, and since this step the host has none:
   that is likely most of it, and it was not separated from the last lookup columns and the
   composition's coefficients. On a card that held the proof nothing would be moved out. That
-  is step 6, and has not been measured.
+  is step 6, [measured since](#step-6-measured-a-card-that-holds-a-proof): nothing was.
 - **More is sent**: the lookup entries' columns, the accumulator's zeros, and moved-out
   columns sent again for the constraints.
 
@@ -1089,6 +1093,187 @@ and what earlier steps left open:
   machine's.
 - **Whether more than a 3080's room changes what is worth doing.** The pack's sizes, the 2 GB
   left free and the launch sizes were all chosen here.
+
+## Step 6, measured: a card that holds a proof
+
+On 2026-12-31, on a machine rented from Lambda for about an hour and a half: one NVIDIA RTX
+A6000 of 48 GB, an AMD EPYC (Rome) of 14 threads, 98 GB of memory, Ubuntu 24.04 with
+Lambda's own stack, driver 580.105.08. The code is commit `c01e68a`, packed with nothing
+uncommitted, and the two scripts above ran as written: `./run.sh`, all ten segments, 32
+minutes from the check to the summary. Nothing was built for this step.
+
+- **Every proof is the run's own, byte for byte**: 60 of 60, thirty of them through the
+  card and thirty by the SIMD backend and the CPU's kernels of a machine that had never
+  made one.
+- **The card held every segment.** No column was moved out for want of room, in any of the
+  ten.
+- **The prover's own tests of a card pass on it**, 76 of them, before anything was timed.
+
+### What a proof takes
+
+Seconds for one proof, the middle run of three through the card, of two on the CPU's
+kernels, and the SIMD backend's one, the three ways taking turns:
+
+| Segment | Through the card | The CPU's kernels | The SIMD backend |
+| --- | --- | --- | --- |
+| 000, the first | 9.84 | 15.69 | 16.24 |
+| 001 | 4.64 | 9.11 | 7.14 |
+| 002 | 5.61 | 8.75 | 7.39 |
+| 003 | 4.85 | 9.00 | 7.23 |
+| 004 | 4.81 | 8.52 | 6.91 |
+| 005 | 4.74 | 9.29 | 7.67 |
+| 006 | 4.91 | 9.48 | 7.39 |
+| 007 | 4.70 | 8.95 | 7.05 |
+| 008 | 3.97 | 5.69 | 4.86 |
+| 009, the argmax | 15.36 | 25.36 | 22.65 |
+| **The chain** | **63.4** | **109.8** | **94.5** |
+
+- **The chain through the card takes two thirds of what the quicker way on the processor
+  takes**, 63 seconds against 95, and each segment between 0.62 and 0.82 of it.
+- **The three runs of a segment through the card agree to within half a second.**
+- **On that machine the SIMD backend is quicker than the CPU's kernels** for nine segments
+  of ten, where on this machine the two are level or the kernels lead. The difference is
+  in making the lookup columns, 4.0 seconds against 2.5 for a middle segment. It was not
+  looked into.
+
+### What holding the proof gains
+
+The same packed code proved three segments on this machine the same evening, whose card of
+10 GB holds none of them. The two machines' processors differ, so each card is set against
+the quicker way on its own processor:
+
+| Segment | | This machine, 3080 | Rented, A6000 |
+| --- | --- | --- | --- |
+| 000 | Through the card, seconds | 14.79 | 9.84 |
+| | The quicker way on the processor | 17.25 | 15.69 |
+| | The card's share of that | 0.86 | 0.63 |
+| | Columns moved out; GB sent | 3,176; 25.7 | none; 5.9 |
+| | Host memory the proof held, GB | 21.0 | 10.7 |
+| 004 | Through the card, seconds | 5.67 | 4.81 |
+| | The quicker way on the processor | 8.91 | 6.91 |
+| | The card's share of that | 0.64 | 0.70 |
+| | Columns moved out; GB sent | 913; 11.4 | none; 3.7 |
+| | Host memory the proof held, GB | 8.8 | 4.7 |
+| 009 | Through the card, seconds | 13.28 | 15.36 |
+| | The quicker way on the processor | 21.07 | 22.65 |
+| | The card's share of that | 0.63 | 0.68 |
+| | Columns moved out; GB sent | 299; 4.5 | none; 3.2 |
+| | Host memory the proof held, GB | 16.1 | 14.3 |
+
+- **The first segment gains**: it takes 0.63 of its processor's time where it took 0.86.
+  It is the one this machine's card is smallest for, with 3,176 columns moved out and
+  26 GB sent where 6 are.
+- **A middle segment and the argmax gain nothing that can be told apart from the two
+  processors.** A middle segment is 0.9 seconds quicker through the rented card, and that
+  machine's processor is two seconds quicker at it too. The argmax segment is two seconds
+  slower there through the card and 1.6 slower on the processor: its time is the lookup
+  columns', 9.5 seconds of 15.4, which are mostly the host's.
+- **So room on the card is worth what was being moved**, and no more. Where little was
+  moved, this machine's card was already doing what a card can.
+- **Two machines, one evening, three runs of each**: the shares are not finer than that.
+- **The host keeps half the memory** for the segments that were moved most, because a
+  column moved out is a column the host holds.
+
+### What the card held, and what crossed
+
+For the first segment, a middle one and the argmax:
+
+| | 000 | 004 | 009 |
+| --- | --- | --- | --- |
+| Columns kept on the card | 9,026 | 5,396 | 802 |
+| The most it held at once, GB | 17.1 | 11.6 | 9.1 |
+| Sent, GB | 5.9 | 3.7 | 3.2 |
+| Fetched, GB | 7.6 | 1.2 | 13.4 |
+| Of which hashes | 6.4 | 0.8 | 12.9 |
+| Seconds copying to the card and from it | 1.0, 1.6 | 0.5, 0.6 | 0.7, 1.8 |
+
+- **A card of 24 GB would hold every segment**, by these figures: the most any holds is
+  17.1 GB, and the prover leaves 2 GB free. That is what step 1 estimated, 16.9. No card of
+  24 GB was run.
+- **The hashes are still what is fetched**, 13 of the argmax segment's 13.4 GB, in under
+  two seconds. Decision 6 stands as it was left.
+- **What is sent is the traces and the lookup entries**, once: 1.5 GB for the FFT and 1.3
+  for the lookup columns of a middle segment.
+
+### What is still the host's
+
+Where a proof's seconds go through the card, the second run:
+
+| | 000 | 004 | 009 |
+| --- | --- | --- | --- |
+| The main trace's columns and commitment | 1.48 | 0.81 | 1.24 |
+| The lookup columns and their commitment | 3.92 | 1.83 | 9.48 |
+| The proof library's part | 4.43 | 2.15 | 4.77 |
+| In all, the trees | 3.12 | 0.70 | 4.99 |
+
+- **No kernel on the card**: the running sum and the sum by rows, which the CPU's kernels
+  do, and the witness, the traces, the channel and the queries, which are the prover's own
+  code.
+- **The argmax segment is the host's for most of its time.** Its lookup columns take 9.5
+  seconds through the card against 8.7 on the SIMD backend: the card gains nothing there.
+  It is the one segment where what is left to do is not on a card at all.
+
+### Several proofs at once
+
+Tried before the machine was given back, for [the plan that follows](MULTI_GPU.md): middle
+segments proved two, three and four at a time, all on the one card and the fourteen
+threads, two rounds, every proof the run's own bytes.
+
+| At once | Seconds for each |
+| --- | --- |
+| 1 | 4.9 |
+| 2 | 5.8 to 6.2 |
+| 3 | 8.3 to 9.0 |
+| 4 | 9.5 to 10.7 |
+
+Two at once is 1.6 times the proofs in the same time. It does not by itself say how much
+of the slowdown is the card's and how much the processor's; the threads, below, say most of
+it is the card's.
+
+### What was tried on the card with nothing built
+
+Before the machine was given back, on the owner's question of what else could be gained
+there. Every proof in these is the run's own bytes. **None of the four found a gain.**
+
+| Tried | Seconds for one proof | What it says |
+| --- | --- | --- |
+| A pack with every operation from 2^12 rows, where the default keeps columns on the card from 2^16 values | A middle segment 8.8 and 12.2 against 4.8; the first 14.8 and 15.3 against 9.9; the argmax 17.8 and 20.2 against 14.7 and 15.6 | Worse everywhere. Small columns cost more in launches than they save, with room to spare or without |
+| Fewer of the processor's threads, `RAYON_NUM_THREADS` | A middle segment 4.7 to 5.0 with 14, 5.1 to 5.2 with 7, 6.1 to 6.3 with 4, 7.8 with 2. The first 9.8 with 14 and 11.5 with 7; the argmax 15.1 and 16.2 | A proof through the card loses 7 to 18 parts in a hundred with half the threads |
+| Two at once, each with 14 threads or each with 7 | 6.3 to 6.4 each, and 6.0 to 6.5 | No difference. What two proofs on one card wait for is the card |
+| The FFT's layers for columns of 2^25 values, by one constant changed in the pack's writer on that machine's copy | The argmax 14.0 to 15.4 against 15.1 to 15.3; the first segment 9.6 and 9.8 against 9.4 and 9.9 | Nothing: the card did the same rows in the same launches, to the row. No column of these segments is that large on the way to the card, and I had read that one was |
+
+And on this machine's card the same evening: glibc asked to back large allocations with
+huge pages (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`). A proof took a twentieth of the page
+faults and the same time, through the card and on the SIMD backend.
+
+- **So the pack's sizes, chosen on a card of 10 GB, are right on one of 48.**
+- **What is left of a proof through the card is not a setting.** For the chain's 63
+  seconds: the lookup columns and their commitment are 29, of which the argmax segment's
+  are 9.5 and mostly the host's own code; the trees are 14 in all, where the card's hashing
+  and the fetch of the hashes are; and the traces are sent once, 1.5 to 3 GB a proof.
+  Each is something to build, on this machine, and measure again.
+
+### What the run answered of what was not known
+
+- **Whether a pack is written and loaded for a newer card: not answered.** The A6000 has
+  the 3080's compute capability, `sm_86`. A second machine, a second driver and a second
+  toolkit wrote a pack and loaded it, which is less than was asked.
+- **How the copies cost there**: as the table has them. The argmax segment's 13 GB of
+  hashes come back at 7 GB a second, as they do here.
+- **Whether more room changes what is worth doing: not looked into.** The pack's sizes and
+  the 2 GB margin were this machine's, unchanged.
+
+### What the run cost
+
+- **An hour and twenty minutes of the machine** until nothing more was needed of it, at
+  $1.09 an hour. The scripts took 32 minutes.
+  Writing the two packs was eleven of them, slower than here: 6.7 and 4.2 minutes.
+- **Twenty-five minutes were wasted**: what watched for the run's end from this machine
+  looked for the script's name among the rented machine's processes, and found its own
+  command each time. The results were fetched when the owner asked what was happening.
+- **The machine came with everything but `rustup` and `uv`**, which were installed in the
+  user's home on the owner's word. NVIDIA's driver, NVRTC, a C compiler and Python 3.12
+  were on the image, Lambda Stack 24.04.
 
 ## Decisions for the owner
 

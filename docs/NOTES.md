@@ -3678,6 +3678,123 @@ Built on 2026-12-31, after step 5.6. The figures are in `docs/METAL_ONE_MEMORY.m
   file of the changed code; `results/`, `results-rows/`, `results-idle/`), `$W/step57.sh`,
   `step57-rows.sh`, `step57-idle.sh REST COUNT`, and `$W/logs/step57/`.
 
+## Columns on the card, step 6, a rented card
+
+Measured on 2026-12-31. The figures are in `docs/DEVICE_COLUMNS.md`.
+
+- **The rented card is not a newer card.** The plan asked whether a pack is written and
+  loaded for a newer card than the 3080. The A6000 that was rented is of the same compute
+  capability, `sm_86`, so the question is as open as it was. I chose the A6000 for being
+  the 3080's kind with more memory, and did not see that this left the question unasked.
+- **Holding the proof gained less than the plan's short version expected.** Of the three
+  segments run on both machines only the first is plainly quicker for the room. The other
+  two were already moving little on a card of 10 GB, and their time is the host's.
+- **The two machines' processors do not rank the two processor ways alike.** On the EPYC
+  the SIMD backend leads the CPU's kernels for nine segments of ten; on the Ryzen they are
+  level or the kernels lead. The lookup columns are where they differ. Not looked into.
+- **My watch for the run's end never ended.** It asked the rented machine, over ssh,
+  whether any process's command had the script's name in it, and the command that asked
+  had. The run had been over for 25 minutes when the owner asked what was happening. A
+  file the run writes at its end, looked for by name, is what to wait on.
+- **A private key was pasted into the session by the owner**, for the rented machine. I
+  did not use the file: the owner put it in place and wrote the host's entry, and was told
+  to delete the key at Lambda when the machine was given back.
+- **Several proofs at once on one card worked as the prover is**, each a process that
+  took all the card's free memory for its budget. Four middle segments at 12 GB each did
+  not run the 48 GB out, and nothing in the prover would have stopped them if they had:
+  the driver would have refused an allocation and a proof would have failed.
+- **`CUDA_VISIBLE_DEVICES` is honoured**, by the driver, not by anything of the prover's.
+- **Two guesses of mine about the argmax segment were wrong, and measuring said so.**
+  That its trees are slow for the page faults of 13 GB of hashes: with huge pages the
+  faults went and the time stayed. And that its large columns are 2^25 values and so
+  left off the card by the pack's limit of 2^24: a pack with layers for 2^25 was used for
+  nothing, to the row. `docs/TINYGRAD_BACKEND.md` says of step 2 that the segment's large
+  columns are 2^25 values; whatever was so then, no column of that size goes to a card
+  now. I did not find which it is, a column that is never sent or a size that is no
+  longer reached.
+- **A pack with everything from 2^12 rows is far slower on a card with room**, 8.8 to 12.2
+  seconds for a middle segment against 4.8. The threshold of 2^16 values was chosen on the
+  3080 and holds.
+
+## Several cards, step 1, a card by its number
+
+Built on 2026-12-31. The report is in `docs/MULTI_GPU.md`.
+
+- **The plan said the CPU and a Mac's GPU take no number, and tinygrad gives them one.** At
+  the pin `Device.canonicalize` drops a `:0` from any name, so `CPU:0` is `CPU` and `METAL:0`
+  is `METAL`. The build follows tinygrad: `:0` is taken on every device, and another number
+  refused on those two.
+- **tinygrad passes a card's number to the driver as the card itself** when it asks the
+  compute capability (`ops_cuda.py`), where the driver's header wants what `cuDeviceGet`
+  gave. On NVIDIA's driver the two are the same number. The prover asks `cuDeviceGet` first;
+  `kernels.cuda_arch` does as tinygrad does.
+- **A refused number had to be kept from becoming the process's card.** The loader keeps one
+  device for a process, opened once, and what it keeps is the result, a failure included. So
+  the count is asked before the device is opened, and the driver is started apart from the
+  device, once.
+- **A check went because nothing can reach it now.** The prover used to compare the device
+  named with the device a pack named elsewhere was for. A name is now taken apart first, and
+  is the CPU's or this prover's one device; the pack is held to that device when it is
+  attached. A name for a device this prover has not got is "unknown device" whether or not a
+  pack is named elsewhere, where before it could be a sentence about the pack.
+- **Three things cannot be tested with one card**: that `CUDA:1` opens the second card, that a
+  process with one card open refuses another, and a pack for a second card of another
+  capability. Removing the first two on purpose is not caught here, and is not counted as
+  caught.
+
+## Several cards, step 2, the handing out
+
+Built on 2026-12-31. The report is in `docs/MULTI_GPU.md`.
+
+- **The plan's rule for a shared card's memory was wrong.** It divided what is free less one
+  margin. Two processes would then have had one margin of 2 GB between them, and each uses
+  its own for the buffers of a launch and for hashes on their way to the host. Each now
+  takes its part of what is free less a margin of its own.
+- **The command cannot say a share in bytes.** The plan had it tell each process its share
+  by `TINYSTARK_DEVICE_MEMORY`. To know what a card has free it would have to open the
+  card, and it opens none. It tells each process how many share its device, by a variable
+  of its own, and the process that opens the card divides.
+- **A failure needs no variable for tests.** The plan had a process made to fail by one. A
+  segment's commitment or witness taken away does it, with nothing added to the prover.
+- **My first test of a failure depended on which process ended first.** It took away the
+  largest segment's witness and expected the smallest never to be started. That holds only
+  if the process that fails ends before the one beside it finishes its proof, and on these
+  small models both take a few milliseconds. It passed here. Rewritten: the two segments
+  begun at once both fail, and then the third is never started whichever ends first. That
+  two places take the two largest is what the test then shows, because in its chain the
+  smallest segment is not the last.
+- **A device on the SIMD backend.** One name has never been read there, and still is not:
+  `TINYSTARK_DEVICE=CUDA` with the SIMD backend proves on the CPU and says nothing, as
+  before. A list is new, and is held to: on the SIMD backend every name in it is `CPU`.
+- **`setup` with a list names its one device to itself.** The command computes a commitment
+  in its own process. It sets the variable to the first name before anything reads it or
+  starts a thread, which is the one place the prover changes its own environment.
+- **A chain's segment is proved by a process as a model of its own**, from the segment's
+  directory, which is what `tools/card_run` has always done. The segment's own
+  `commitment.json` is what that process reads; the command reads the chain's.
+- **A process started later on a shared card sees less free**, what the others have taken
+  being gone, and takes its part of that. Its share is then smaller than an even one. It
+  was left so: the other way to err is to fill the card.
+- **I ordered the handing out by cells first, and that was wrong for the one real chain.**
+  SmolLM2's segment that ends in the argmax commits to 348 million cells, the fewest of the
+  ten, and takes 15 seconds, the longest; the first segment commits to 955 million and takes
+  10. By cells the argmax was begun last. The order is now by the tallest column and then by
+  cells, which is what the plan's words said. What a proof's time follows across heights is
+  not known beyond these ten.
+- **Three of fifty alterations were not caught, each a test I had not written**: `setup` on
+  the last device named in place of the first; the flag of a dishonest prover not given to
+  the processes of a model's runs; a proof that reads and is not accepted counted as proved.
+  Written since, and caught.
+- **A wrong scheduler made my test spin for ever.** With one place where two were asked for,
+  the test of a failure waited for a second unit to start. A test that never ends is not a
+  test that fails: its waits have an end now.
+- **My timing script compared nothing for the chain the first time.** Its loop over the
+  proofs expanded its pattern in the wrong directory, and its DeiT-Tiny proof was compared
+  with a file the timing harness writes in another form. Every line said "different". The
+  seconds stand; the comparison was run again, and every proof is the one on disk.
+- **On the 3080 two at once is slower than in turn**, 116 seconds for SmolLM2's chain against
+  88. Measured twice, in passing. Step 3 is where two at once is measured.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),

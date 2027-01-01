@@ -21,6 +21,8 @@ pub mod air;
 pub mod backend;
 pub mod chain;
 pub mod commitment;
+#[cfg(feature = "prover")]
+pub mod handout;
 #[cfg(feature = "tinygrad-backend")]
 pub mod kernels;
 pub mod model;

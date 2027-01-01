@@ -338,6 +338,43 @@ def test_a_chain_is_proved_on_the_tinygrad_backend_with_one_pack(tinygrad_prover
     assert not list(model_dir.glob("segments/*/kernels"))
     assert st.verify(model_dir / "commitment.json", public_input=x, public_output=y,
                      proof=tmp_path / "tinygrad" / "run" / "proof.bin")  # fmt: skip
+    # With several devices named, as a tuple, the segments are proved as
+    # many at once as there are names, each in a process of the prover's
+    # own: here on the CPU's kernels, twice over. The proofs are the same
+    # bytes, and so is the commitment, which is computed on the first named.
+    import shutil
+
+    def proofs(run_dir):
+        return [file.read_bytes() for file in [run_dir / "proof.bin", *sorted(run_dir.glob("segments/*/proof.bin"))]]
+
+    in_turn = proofs(tmp_path / "tinygrad" / "run")
+    assert len(in_turn) == 1 + len(chain.segments)
+    several = ("CPU", "CPU:0")
+    kept = (model_dir / "commitment.json").read_bytes()
+    (model_dir / "commitment.json").unlink()
+    handed = st.Prover(tinygrad_prover, backend="tinygrad", kernels=model_dir / "kernels", device=several)
+    result = handed.setup(model_dir, "insecure-test")
+    assert result.returncode == 0, result.stderr
+    assert (model_dir / "commitment.json").read_bytes() == kept == made["simd"][0]
+    # It is the first named that setup computes on, and not another: the
+    # model has no kernels for this prover's other device, which is asked
+    # for them only when it is first.
+    import sys
+
+    other = "METAL" if sys.platform == "darwin" else "CUDA"
+    for devices, first in (("CPU", other), True), ((other, "CPU"), False), (("CPU", "CPU", other), True):
+        named = st.Prover(tinygrad_prover, backend="tinygrad", kernels=model_dir / "kernels", device=devices)
+        result = named.setup(model_dir, "insecure-test")
+        assert (result.returncode == 0) == first, (devices, result.stderr)
+        assert first or other.lower() in result.stderr, result.stderr
+    assert (model_dir / "commitment.json").read_bytes() == kept
+    for devices in (several, ["CPU", "CPU", "CPU"]):
+        run_dir = tmp_path / "several" / f"run-{len(devices)}"
+        shutil.copytree(tmp_path / "tinygrad" / "run", run_dir)
+        for proof in run_dir.glob("**/proof.bin"):
+            proof.unlink()
+        st.prove_chain(model_dir, run_dir, prover=prover, backend="tinygrad", device=devices)
+        assert proofs(run_dir) == in_turn, devices
 
 
 def test_a_backend_is_named_or_left_out(prover_binary, tmp_path):

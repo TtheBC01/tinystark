@@ -18351,13 +18351,17 @@ mod tests {
             // and counts what the device was sent and what it did. With no
             // device named, nothing is counted.
             use crate::kernels::{CPU, DEVICE_VARIABLE};
+            // A device is named with its number, or without: `CUDA:0` is
+            // `CUDA`.
             let named = std::env::var(DEVICE_VARIABLE)
                 .ok()
-                .filter(|device| !device.trim().is_empty() && device != CPU);
+                .filter(|device| !device.trim().is_empty())
+                .map(|device| crate::kernels::device_of(&device).unwrap().0)
+                .filter(|&device| device != CPU);
             let f = argmax::fixture(1, 9, [1, 5], 12);
             TinygradBackend::use_test_kernels();
             let pack = TinygradBackend::kernels().unwrap();
-            assert_eq!(pack.device(), named.as_deref());
+            assert_eq!(pack.device(), named);
             let (work, (launches, sent, fetched)) = (pack.device_work(), pack.device_traffic());
             let prover = prepared(&f, BackendChoice::Tinygrad);
             let ours = prover.prove(&f.io, &f.traces).unwrap().to_bytes();
@@ -18391,9 +18395,13 @@ mod tests {
             // pack counts the tables it did each for. Other tests prove at
             // the same time, and only ever raise the counts.
             use crate::kernels::{CPU, DEVICE_VARIABLE};
+            // A device is named with its number, or without: `CUDA:0` is
+            // `CUDA`.
             let named = std::env::var(DEVICE_VARIABLE)
                 .ok()
-                .filter(|device| !device.trim().is_empty() && device != CPU);
+                .filter(|device| !device.trim().is_empty())
+                .map(|device| crate::kernels::device_of(&device).unwrap().0)
+                .filter(|&device| device != CPU);
             let f = argmax::fixture(1, 9, [1, 5], 12);
             TinygradBackend::use_test_kernels();
             let pack = TinygradBackend::kernels().unwrap();

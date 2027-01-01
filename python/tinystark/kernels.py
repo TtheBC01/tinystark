@@ -1284,22 +1284,48 @@ def _c_renderer():
 CUDA_DEFAULT_ARCH = "sm_80"
 
 
-def cuda_arch() -> str:
-    """The compute capability of this machine's first CUDA card, as the
-    compiler names it, or :data:`CUDA_DEFAULT_ARCH` where there is none."""
+def cuda_arch(number: int = 0) -> str:
+    """The compute capability of this machine's CUDA card of this number,
+    as the compiler names it: the first card's when no number is given, and
+    :data:`CUDA_DEFAULT_ARCH` where the first is asked for and there is none.
+
+    A ``ValueError`` for any other number the machine has no card for, which
+    says how many cards there are."""
     import ctypes
 
+    cards = 0
     try:
         from tinygrad.runtime.autogen import cuda
 
-        major, minor = ctypes.c_int(), ctypes.c_int()
-        if cuda.cuInit(0) != 0:
-            return CUDA_DEFAULT_ARCH
-        if cuda.cuDeviceComputeCapability(ctypes.byref(major), ctypes.byref(minor), 0) != 0:
-            return CUDA_DEFAULT_ARCH
+        major, minor, count = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        if cuda.cuInit(0) == 0 and cuda.cuDeviceGetCount(ctypes.byref(count)) == 0:
+            cards = count.value
     except (ImportError, OSError, AttributeError):
+        pass
+    if number and number >= cards:
+        raise ValueError(
+            f"CUDA:{number}: this machine has {cards} CUDA card{'' if cards == 1 else 's'}, "
+            "numbered from 0"
+        )
+    if number >= cards:
+        return CUDA_DEFAULT_ARCH
+    # A card's number is what the driver knows it by, as tinygrad has it.
+    if cuda.cuDeviceComputeCapability(ctypes.byref(major), ctypes.byref(minor), number) != 0:
+        if number:
+            raise ValueError(f"CUDA:{number}: the driver does not say what the card is")
         return CUDA_DEFAULT_ARCH
     return f"sm_{major.value}{minor.value}"
+
+
+def oldest_arch(archs) -> str:
+    """Of several compute capabilities, as the compiler names them, the
+    oldest: a card loads kernels compiled for its own or an older one, so
+    kernels compiled for this one are every one of those cards'."""
+    archs = list(archs)
+    for arch in archs:
+        if not (arch.startswith("sm_") and arch[3:].isascii() and arch[3:].isdigit()):
+            raise ValueError(f"{arch!r} is not a compute capability, as sm_86 is")
+    return min(archs, key=lambda arch: int(arch[3:]))
 
 
 class NoCompiler(RuntimeError):

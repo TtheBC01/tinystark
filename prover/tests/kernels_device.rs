@@ -31,7 +31,7 @@ use stwo::core::fields::m31::P;
 
 use stwo::core::vcs::blake2_hash::Blake2sHasher;
 use tinystark_prover::kernels::{
-    CardColumn, Constraint, ConstraintValue, DeviceConstraint, DeviceConstraintValue,
+    device_of, CardColumn, Constraint, ConstraintValue, DeviceConstraint, DeviceConstraintValue,
     DeviceEvaluation, DeviceQuotientTerm, Evaluation, Fold, Interpolation, KernelPack, Layout,
     LookupEntry, LookupValue, Multiplicity, Place, Placed, QuotientTerm, DEVICE, DEVICE_DIRECTORY,
     DEVICE_IMAGE_FILE, DEVICE_LANGUAGE, DEVICE_PACK_VARIABLE, DEVICE_VARIABLE, LARGE_BYTES,
@@ -105,11 +105,28 @@ fn copied_for(
     }
 }
 
+/// What the environment names for a device, taken apart, where it names
+/// one that is not the CPU: what it is, and which of the machine's.
+fn named() -> Option<(&'static str, usize)> {
+    match std::env::var(DEVICE_VARIABLE) {
+        Ok(device) if !device.trim().is_empty() => {
+            Some(device_of(&device).unwrap()).filter(|&(kind, _)| kind != "CPU")
+        }
+        _ => None,
+    }
+}
+
+/// Which of the machine's devices these tests are run on: the one the
+/// environment names, and the first where it names none.
+fn number() -> usize {
+    named().map_or(0, |(_, number)| number)
+}
+
 /// The pack with a device's kernels and the pack without, or nothing where
 /// the environment names no device.
 fn packs(test: &str) -> Option<(KernelPack, KernelPack)> {
-    match std::env::var(DEVICE_VARIABLE) {
-        Ok(device) if !device.trim().is_empty() && device != "CPU" => {
+    match named() {
+        Some((device, number)) => {
             USING.with(|using| {
                 let held = DEVICE_IN_USE
                     .read()
@@ -117,10 +134,11 @@ fn packs(test: &str) -> Option<(KernelPack, KernelPack)> {
                 *using.borrow_mut() = Some(held);
             });
             let on_device = pack();
-            assert_eq!(on_device.device(), Some(device.as_str()));
+            assert_eq!(on_device.device(), Some(device));
+            assert_eq!(on_device.device_number(), Some(number));
             Some((on_device, cpu_pack()))
         }
-        _ => {
+        None => {
             eprintln!("{test}: not run, {DEVICE_VARIABLE} names no device");
             None
         }
@@ -178,7 +196,7 @@ fn a_devices_pack_is_beside_the_cpus_and_says_what_it_is() {
     // A second device's pack is refused: a pack has one device.
     let mut again = pack();
     let refused = again
-        .attach_device(std::path::Path::new("/nonexistent"))
+        .attach_device(std::path::Path::new("/nonexistent"), number())
         .unwrap_err();
     assert!(refused.contains("already"), "{refused}");
 }
@@ -419,7 +437,7 @@ fn device_without(name: &str, operations: &[&str]) -> KernelPack {
         false,
     );
     let mut pack = cpu_pack();
-    pack.attach_device(&dir).unwrap();
+    pack.attach_device(&dir, number()).unwrap();
     pack
 }
 
@@ -1321,7 +1339,7 @@ fn a_devices_constraints_are_the_cpus_and_a_table_is_one_or_the_others() {
         false,
     );
     let mut mixed = cpu_pack();
-    mixed.attach_device(&lacking).unwrap();
+    mixed.attach_device(&lacking, number()).unwrap();
     assert_eq!(
         mixed.device_constraint_kernels(),
         Some((kernels - 1, log_launch))
@@ -1806,6 +1824,51 @@ fn a_columns_rows_read_together_from_a_device_are_its_values() {
 // What is refused
 // ---------------------------------------------------------------------------
 
+#[test]
+fn a_device_is_opened_by_its_number_and_one_the_machine_lacks_is_refused() {
+    let test = "a_device_is_opened_by_its_number_and_one_the_machine_lacks_is_refused";
+    let Some((device, cpu)) = packs(test) else {
+        return;
+    };
+    // The device is the one of the number the environment names.
+    assert_eq!(device.device_number(), Some(number()));
+    assert_eq!(cpu.device_number(), None);
+    // No machine has this many. The refusal says how many this one has,
+    // and a Mac that it has one GPU.
+    let refused = match cpu_pack().attach_device(&device_pack(), 4096) {
+        Ok(()) => panic!("a device of number 4096 was opened"),
+        Err(why) => why,
+    };
+    if DEVICE == "CUDA" {
+        assert!(refused.contains("CUDA:4096"), "{refused}");
+        assert!(refused.contains("numbered from 0"), "{refused}");
+    } else {
+        assert!(refused.contains("METAL:4096"), "{refused}");
+        assert!(refused.contains("one GPU"), "{refused}");
+    }
+    // What was refused is not what the process is left with: the device
+    // it had is still the one it has, and still computes.
+    let mut again = cpu_pack();
+    again.attach_device(&device_pack(), number()).unwrap();
+    assert_eq!(again.device_number(), Some(number()));
+    let (rows, mut rng) = (1usize << 12, Lcg(83));
+    let values = four(&mut rng, 2 * rows);
+    let twiddles: Vec<u32> = rng.column(rows).iter().map(|t| 2 * t).collect();
+    let alpha: [u32; 4] = std::array::from_fn(|_| rng.element());
+    let (mut ours, mut theirs) = (unwritten(rows), unwritten(rows));
+    let did = worked(&again, || {
+        let (values, ours) = (refs(&values), muts(&mut ours));
+        again
+            .fold(Fold::Line, values, &twiddles, alpha, ours, 16)
+            .unwrap();
+    });
+    let theirs_into = muts(&mut theirs);
+    cpu.fold(Fold::Line, refs(&values), &twiddles, alpha, theirs_into, 16)
+        .unwrap();
+    assert!(ours == theirs);
+    assert_eq!(did, rows as u64);
+}
+
 /// The device's pack these tests are run with.
 fn device_pack() -> PathBuf {
     match std::env::var(DEVICE_PACK_VARIABLE) {
@@ -1848,7 +1911,7 @@ fn changed_device(
 
 /// What attaching the device's pack in `dir` is refused with.
 fn refused(dir: &Path) -> String {
-    match cpu_pack().attach_device(dir) {
+    match cpu_pack().attach_device(dir, number()) {
         Ok(()) => panic!("{} was attached", dir.display()),
         Err(why) => why,
     }
@@ -2541,6 +2604,50 @@ fn a_device_is_named_by_one_of_two_names_and_its_pack_is_looked_for() {
     }
     // The repository keeps no pack for a device: it is a machine's.
     assert!(refused(DEVICE).contains(DEVICE_DIRECTORY));
+    // A device's number follows a colon, as tinygrad names devices, and
+    // with none it is 0: the first card.
+    assert_eq!(device_of("CPU"), Ok(("CPU", 0)));
+    assert_eq!(device_of("CPU:0"), Ok(("CPU", 0)));
+    assert_eq!(device_of(DEVICE), Ok((DEVICE, 0)));
+    assert_eq!(device_of(&format!("{DEVICE}:0")), Ok((DEVICE, 0)));
+    assert!(refused(&format!("{DEVICE}:0")).contains(DEVICE_DIRECTORY));
+    // What follows the colon is a number in digits, and nothing else.
+    for number in ["", "x", "-1", "+1", " 1", "1 ", "1:2", "0x1", "1.0"] {
+        let device = format!("{DEVICE}:{number}");
+        let why = refused(&device);
+        assert!(
+            why.contains("unknown device") && why.contains("digits"),
+            "{why}"
+        );
+    }
+    let why = refused(&format!("{DEVICE}:99999999999999999999999999"));
+    assert!(
+        why.contains("unknown device") && why.contains("that many"),
+        "{why}"
+    );
+    assert!(refused(":0").contains("unknown device"));
+    // The CPU has no number but 0, and neither has a Mac's GPU.
+    let why = refused("CPU:1");
+    assert!(
+        why.contains("unknown device") && why.contains("takes no number"),
+        "{why}"
+    );
+    if DEVICE == "CUDA" {
+        // A card has: which cards a machine has is asked when one is
+        // opened, and before that its pack is looked for.
+        assert_eq!(device_of("CUDA:1"), Ok(("CUDA", 1)));
+        assert_eq!(device_of("CUDA:07"), Ok(("CUDA", 7)));
+        assert!(refused("CUDA:1").contains(DEVICE_DIRECTORY));
+        // This prover's other device is not a Mac's GPU, by any number.
+        assert!(refused("METAL:1").contains("unknown device"));
+    } else {
+        let why = refused("METAL:1");
+        assert!(
+            why.contains("unknown device") && why.contains("takes no number"),
+            "{why}"
+        );
+        assert!(refused("CUDA:1").contains("unknown device"));
+    }
     // What a pack calls the device, where it is and what its kernels are
     // compiled to are what the Python side writes: for a CUDA card these.
     let written = (DEVICE_DIRECTORY, DEVICE_LANGUAGE, DEVICE_IMAGE_FILE);
@@ -2550,12 +2657,10 @@ fn a_device_is_named_by_one_of_two_names_and_its_pack_is_looked_for() {
         assert_eq!(DEVICE, "METAL");
         assert_eq!(written, ("metal", "MTLB", "kernels.mtlb"));
     }
-    assert_eq!(
-        KernelPack::open_on(&repository_pack(), &build_dir(), "CPU")
-            .unwrap()
-            .device(),
-        None
-    );
+    for cpu in ["CPU", "CPU:0"] {
+        let pack = KernelPack::open_on(&repository_pack(), &build_dir(), cpu).unwrap();
+        assert_eq!((pack.device(), pack.device_number()), (None, None));
+    }
     // A record of the CPU's pack that says how it is launched, as a
     // device's does, is refused: a pack is for one device.
     let function = "\"function\": \"tinystark_scale_5\",";

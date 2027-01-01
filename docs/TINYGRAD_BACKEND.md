@@ -297,7 +297,7 @@ the owner's word on 2026-12-25, on this machine's card; step 9 waits:
 | # | Step | Done when |
 | --- | --- | --- |
 | 8 | **A CUDA loader**, then other devices one at a time. **[Built for CUDA](#step-8-built-a-loader-for-a-cuda-card)** | The same tests on each, and the timings |
-| 9 | **Columns that live on the device**, if the timings say transfers are what is left | Its own plan: [approved on 2026-12-25](DEVICE_COLUMNS.md), with five of its six steps built: the last, [a table's constraints and its lookup columns on the card](DEVICE_COLUMNS.md#step-5-built-a-tables-constraints-and-its-lookup-columns-on-the-card). The sixth is a measurement on a rented machine |
+| 9 | **Columns that live on the device**, if the timings say transfers are what is left | Its own plan: [approved on 2026-12-25](DEVICE_COLUMNS.md), with five of its six steps built: the last, [a table's constraints and its lookup columns on the card](DEVICE_COLUMNS.md#step-5-built-a-tables-constraints-and-its-lookup-columns-on-the-card). The sixth, a measurement on a rented machine, was [made on 2026-12-31](DEVICE_COLUMNS.md#step-6-measured-a-card-that-holds-a-proof): SmolLM2's chain takes 63 seconds through a card that holds it, against 95 on the SIMD backend there |
 
 *From [the reading on this machine's card](#a-reading-on-this-machines-card), 2026-12-25:*
 transfers are what is left. With host columns a loader gains little, and step 9 is where a
@@ -1397,6 +1397,14 @@ st.prove(model, witness, model_dir, run_dir, backend="tinygrad", device="CUDA")
 
 - **`device`** is tinygrad's name for a device: `"CPU"`, which is what it is when left out, or
   `"CUDA"`. A prover run by hand takes it from `TINYSTARK_DEVICE`.
+- **A machine's second card is `"CUDA:1"`**, as tinygrad names it, and `"CUDA"` is `"CUDA:0"`,
+  the first.
+- **Several devices are a tuple of names**, as tinygrad has them: `device=("CUDA:0", "CUDA:1")`,
+  and for every card of a machine
+  `tuple(f"CUDA:{i}" for i in range(Device["CUDA"].count()))`. A chain's segments are then
+  proved as many at once as there are names, each in a process of the prover's own with one
+  device. A prover run by hand takes `TINYSTARK_DEVICE=CUDA:0,CUDA:1`. The proofs are the
+  same bytes: [several cards at once](MULTI_GPU.md).
 - **Setup writes the card's kernels** beside the CPU's, into `model_dir/kernels/cuda`. That
   needs NVRTC, the CUDA toolkit's compiler, which tinygrad's own CUDA device needs too. Where
   it is missing, setup says so and writes nothing.

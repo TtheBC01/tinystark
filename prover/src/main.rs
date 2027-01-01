@@ -55,6 +55,12 @@ proof parameters:
 prove writes proof.bin into each run directory, in the order given, and
 stops at the first run it cannot prove. The model is prepared once for all.
 
+where TINYSTARK_DEVICE names several devices with commas between them, as
+CUDA:0,CUDA:1, prove makes as many proofs at once as there are names, each
+in a process of its own on one of the devices: a chain's segments, the
+largest first, or a model's runs. A device named twice has two proofs at
+once. The proofs are the same bytes. setup computes on the first named.
+
 symbols prints the structures of the model's constraints, which the tinygrad
 backend's constraint kernels are written from. It is there in a prover built
 with that backend.
@@ -268,9 +274,26 @@ fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), String> 
     std::fs::write(path, json + "\n").map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The devices to hand proofs out to, where the environment names several:
+/// the places of its list. Nothing for one device's name, or none.
+#[cfg(feature = "prover")]
+fn devices() -> Result<Option<Vec<tinystark_prover::handout::Slot>>, String> {
+    use tinystark_prover::backend::BackendChoice;
+    use tinystark_prover::handout::{is_list, slots, DEVICE_VARIABLE};
+
+    match std::env::var(DEVICE_VARIABLE) {
+        Ok(named) if is_list(&named) => {
+            let backend = BackendChoice::from_environment()?;
+            slots(&named, backend)
+                .map(Some)
+                .map_err(|why| format!("{DEVICE_VARIABLE}: {why}"))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(feature = "prover")]
 fn cmd_setup(args: &Args) -> ExitCode {
-    use tinystark_prover::air::size;
     use tinystark_prover::model::Matmul;
 
     let ([model_dir], Some(params), true) = (
@@ -280,6 +303,16 @@ fn cmd_setup(args: &Args) -> ExitCode {
     ) else {
         return usage();
     };
+    // A commitment is computed in this process, on one device: of several
+    // named, the first. Said before anything reads the name or starts a
+    // thread.
+    match devices() {
+        Ok(Some(slots)) => {
+            std::env::set_var(tinystark_prover::handout::DEVICE_VARIABLE, &slots[0].name)
+        }
+        Ok(None) => {}
+        Err(e) => return fail(e),
+    }
     let matmul = match args.matmul.as_deref().map(Matmul::from_name) {
         None => Matmul::DEFAULT,
         Some(Some(matmul)) => matmul,
@@ -301,9 +334,10 @@ fn cmd_setup(args: &Args) -> ExitCode {
     for (index, dir) in dirs.iter().enumerate() {
         match setup_model(dir, params, matmul, true) {
             Ok(commitment) => {
-                let cells: u64 = size(&commitment.tables).cells.iter().sum();
+                let (tallest, cells) = tinystark_prover::handout::proof_size(&commitment.tables);
                 println!(
-                    "segment {}: {} operations, {cells} committed cells",
+                    "segment {}: {} operations, {cells} committed cells, the tallest column \
+                     2^{tallest} rows",
                     segment_name(index),
                     commitment.info.len()
                 );
@@ -444,9 +478,76 @@ fn chain_proof(chain: &ChainCommitment, run_dir: &Path) -> Result<ChainProof, St
     Ok(ChainProof { links, proofs })
 }
 
+/// Whether the run in `run_dir` has a proof that is accepted for its
+/// `io.npz` under `commitment`. A run whose files cannot be read has none.
+#[cfg(feature = "prover")]
+fn proved(commitment: &Commitment, run_dir: &Path) -> bool {
+    let (input, output) = (&commitment.public_input, &commitment.public_output);
+    let io = PublicIo::load_as(
+        &run_dir.join("io.npz"),
+        (&input.name, input.len),
+        (&output.name, output.len),
+        commitment.widths(),
+    );
+    let proof = std::fs::read(run_dir.join("proof.bin"))
+        .ok()
+        .and_then(|bytes| Proof::from_bytes(&bytes).ok());
+    match (io, proof) {
+        (Ok(io), Some(proof)) => verify(commitment, &io, proof).is_ok(),
+        _ => false,
+    }
+}
+
+/// Proves each of `units`, a model's directory with the runs to prove it
+/// on, in a process of its own on one of `slots`, as many at once as there
+/// are places (`handout.rs`). `said` is what a unit is called in what is
+/// printed. When one fails the others being made are finished, no other is
+/// started, and the error says which failed, in its own words.
+#[cfg(feature = "prover")]
+fn prove_elsewhere(
+    units: &[(String, PathBuf, Vec<PathBuf>)],
+    slots: &[tinystark_prover::handout::Slot],
+    allow_mismatch: bool,
+    said: impl Fn(&str, &str) + Sync,
+) -> Result<(), String> {
+    use tinystark_prover::handout::{child, hand_out, run};
+
+    let program = std::env::current_exe()
+        .map_err(|why| format!("this program does not know where it is, to start itself: {why}"))?;
+    let outcomes = hand_out(units.len(), slots.len(), |unit, slot| {
+        let (name, model_dir, run_dirs) = &units[unit];
+        run(&mut child(
+            &program,
+            model_dir,
+            run_dirs,
+            allow_mismatch,
+            &slots[slot],
+        ))?;
+        said(name, &slots[slot].name);
+        Ok(())
+    });
+    let failed: Vec<String> = outcomes
+        .iter()
+        .zip(units)
+        .filter_map(|(outcome, (name, ..))| match outcome {
+            Some((slot, Err(why))) => Some(format!("{name}, on {}: {why}", slots[*slot].name)),
+            _ => None,
+        })
+        .collect();
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let left = outcomes.iter().filter(|outcome| outcome.is_none()).count();
+    let unstarted = match left {
+        0 => String::new(),
+        _ => format!("\n{left} more not started"),
+    };
+    Err(failed.join("\n") + &unstarted)
+}
+
 #[cfg(feature = "prover")]
 fn cmd_prove(args: &Args) -> ExitCode {
-    const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
+    use tinystark_prover::handout::MISMATCH_FLAG;
     let allow_mismatch = match args.flags.as_slice() {
         [] => false,
         [flag] if flag == MISMATCH_FLAG => true,
@@ -462,6 +563,12 @@ fn cmd_prove(args: &Args) -> ExitCode {
     }
     let model_dir = Path::new(model_dir);
     let run_dirs: Vec<PathBuf> = run_dirs.iter().map(PathBuf::from).collect();
+    // With several devices named, the proofs are made by processes of this
+    // program, one device each, and this one opens none.
+    let slots = match devices() {
+        Ok(slots) => slots,
+        Err(e) => return fail(e),
+    };
 
     let commitment = match AnyCommitment::read(&model_dir.join("commitment.json")) {
         Ok(commitment) => commitment,
@@ -474,10 +581,26 @@ fn cmd_prove(args: &Args) -> ExitCode {
     let chain = match (commitment, dirs) {
         (_, Err(e)) => return fail(e),
         (AnyCommitment::Model(commitment), Ok(None)) => {
-            return match prove_model(model_dir, &commitment, &run_dirs, allow_mismatch, false) {
+            let made = match &slots {
+                None => prove_model(model_dir, &commitment, &run_dirs, allow_mismatch, false),
+                // A run is a proof: each is handed out. With one run it is
+                // made on the first device named.
+                Some(slots) => {
+                    let units: Vec<_> = run_dirs
+                        .iter()
+                        .map(|run| {
+                            let name = format!("run {}", run.display());
+                            (name, model_dir.to_owned(), vec![run.clone()])
+                        })
+                        .collect();
+                    let said = |name: &str, device: &str| println!("{name} proved on {device}");
+                    prove_elsewhere(&units, slots, allow_mismatch, said)
+                }
+            };
+            return match made {
                 Ok(()) => ExitCode::from(EXIT_OK),
                 Err(e) => fail(e),
-            }
+            };
         }
         (AnyCommitment::Chain(chain), Ok(Some(dirs))) if dirs.len() == chain.segments.len() => {
             (chain, dirs)
@@ -499,17 +622,51 @@ fn cmd_prove(args: &Args) -> ExitCode {
         }
     };
     let (chain, dirs) = chain;
-    // Segment by segment, each prepared once for every run and let go.
     let n = chain.segments.len();
-    for (index, (dir, segment)) in dirs.iter().zip(&chain.segments).enumerate() {
-        let runs: Vec<PathBuf> = run_dirs
+    let runs_of = |index: usize| -> Vec<PathBuf> {
+        run_dirs
             .iter()
             .map(|run| run.join("segments").join(segment_name(index)))
-            .collect();
-        if let Err(e) = prove_model(dir, segment, &runs, allow_mismatch, true) {
-            return fail(format!("segment {}: {e}", segment_name(index)));
+            .collect()
+    };
+    match &slots {
+        // Segment by segment, each prepared once for every run and let go.
+        None => {
+            for (index, (dir, segment)) in dirs.iter().zip(&chain.segments).enumerate() {
+                if let Err(e) = prove_model(dir, segment, &runs_of(index), allow_mismatch, true) {
+                    return fail(format!("segment {}: {e}", segment_name(index)));
+                }
+                println!("segment {} of {n} proved", segment_name(index));
+            }
         }
-        println!("segment {} of {n} proved", segment_name(index));
+        // Several segments at once, each a process's with one device. A
+        // segment is handed out whole, with every run that has no accepted
+        // proof of it, so that it is still prepared once; the largest
+        // first, by what its commitment says it commits to.
+        Some(slots) => {
+            use tinystark_prover::handout::{largest_first, proof_size};
+
+            let (mut units, mut sizes) = (Vec::new(), Vec::new());
+            for (index, (dir, segment)) in dirs.iter().zip(&chain.segments).enumerate() {
+                let mut runs = runs_of(index);
+                runs.retain(|run| !proved(segment, run));
+                if runs.is_empty() {
+                    println!("segment {} of {n} proved already", segment_name(index));
+                    continue;
+                }
+                let name = format!("segment {}", segment_name(index));
+                units.push(Some((name, dir.clone(), runs)));
+                sizes.push(proof_size(&segment.tables));
+            }
+            let units: Vec<_> = largest_first(&sizes)
+                .into_iter()
+                .map(|index| units[index].take().expect("each once"))
+                .collect();
+            let said = |name: &str, device: &str| println!("{name} of {n} proved on {device}");
+            if let Err(e) = prove_elsewhere(&units, slots, allow_mismatch, said) {
+                return fail(e);
+            }
+        }
     }
     for run_dir in &run_dirs {
         let written = chain_proof(&chain, run_dir).and_then(|proof| {

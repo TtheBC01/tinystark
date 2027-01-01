@@ -150,12 +150,63 @@ pub const DEVICE_LANGUAGE: &str = card::LANGUAGE;
 pub const DEVICE_IMAGE_FILE: &str = card::IMAGE_FILE;
 /// The environment variable that names the device to compute on, for a
 /// process that was not told another way: `CPU`, which is what it is when
-/// unset, or [`DEVICE`].
-pub const DEVICE_VARIABLE: &str = "TINYSTARK_DEVICE";
+/// unset, or [`DEVICE`], with a card's number where it is not the first,
+/// as [`device_of`] reads it. A list of several is for the `prove` command
+/// to hand proofs out to (`handout.rs`), and is no device's name here.
+pub use crate::handout::DEVICE_VARIABLE;
 /// The environment variable that names the directory of the device's pack,
 /// where that is not the directory of the device's name inside the CPU's
 /// pack.
 pub const DEVICE_PACK_VARIABLE: &str = "TINYSTARK_DEVICE_PACK";
+
+/// A device's name as tinygrad has it, taken apart: what the device is,
+/// [`CPU`] or [`DEVICE`], and its number, which follows a colon and is 0
+/// where there is none. `CUDA` is `CUDA:0`, the machine's first card, and
+/// `CUDA:1` its second.
+///
+/// Refused: a name that is neither device's; what follows a colon and is
+/// not a number in digits; and a number other than 0 for the CPU, or for a
+/// device a machine has one of. Whether the machine has a card of the
+/// number is asked when the device is opened.
+pub fn device_of(name: &str) -> Result<(&'static str, usize), String> {
+    let (kind, number) = match name.split_once(':') {
+        Some((kind, number)) => (kind, Some(number)),
+        None => (name, None),
+    };
+    let kind = match kind {
+        CPU => CPU,
+        kind if kind == card::NAME => card::NAME,
+        _ => {
+            return Err(format!(
+                "unknown device {name:?}: the devices are {CPU:?} and {:?}",
+                card::NAME
+            ))
+        }
+    };
+    let number = match number {
+        None => 0,
+        Some(digits)
+            if !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit()) =>
+        {
+            digits
+                .parse::<usize>()
+                .map_err(|_| format!("unknown device {name:?}: no machine has that many"))?
+        }
+        Some(_) => {
+            return Err(format!(
+                "unknown device {name:?}: what follows the colon is the device's number, in \
+                 digits, as in \"CUDA:1\""
+            ))
+        }
+    };
+    if number != 0 && (kind == CPU || !card::NUMBERED) {
+        return Err(format!(
+            "unknown device {name:?}: {kind} takes no number but 0, a machine having one"
+        ));
+    }
+    Ok((kind, number))
+}
+
 const EVALUATE_LAYER: &str = "evaluate_layer";
 const INTERPOLATE_LAYER: &str = "interpolate_layer";
 const SCALE: &str = "scale";
@@ -716,8 +767,9 @@ pub struct KernelPack {
     device_layers: BTreeMap<(Direction, u32, u32), card::Kernel>,
     device_scales: BTreeMap<u32, card::Kernel>,
     device_constraints: BTreeMap<String, constraints::ConstraintKernel>,
-    /// The device whose pack was attached, by its name, and what it is.
-    device: Option<(String, String)>,
+    /// The device whose pack was attached, by its name, what it is, and
+    /// which of the machine's it is.
+    device: Option<(String, String, usize)>,
     /// How much this pack's kernels for a device have done: see
     /// [`KernelPack::device_work`].
     device_work: AtomicU64,
@@ -901,18 +953,13 @@ impl KernelPack {
     /// The pack in `pack_dir` for the CPU, and with it the pack for
     /// `device` that is beside it: [`CPU`], which is [`KernelPack::open`],
     /// or [`DEVICE`], whose pack is in [`DEVICE_DIRECTORY`] inside
-    /// `pack_dir`.
+    /// `pack_dir`. A card is named with its number where it is not the
+    /// machine's first, as [`device_of`] reads it.
     pub fn open_on(pack_dir: &Path, build_dir: &Path, device: &str) -> Result<Self, String> {
+        let (kind, number) = device_of(device)?;
         let mut pack = Self::open(pack_dir, build_dir)?;
-        match device {
-            CPU => {}
-            name if name == card::NAME => pack.attach_device(&pack_dir.join(card::DIRECTORY))?,
-            other => {
-                return Err(format!(
-                    "unknown device {other:?}: the devices are {CPU:?} and {:?}",
-                    card::NAME
-                ))
-            }
+        if kind != CPU {
+            pack.attach_device(&pack_dir.join(card::DIRECTORY), number)?;
         }
         Ok(pack)
     }
@@ -927,18 +974,16 @@ impl KernelPack {
             _ => None,
         };
         let device = named(DEVICE_VARIABLE).unwrap_or_else(|| CPU.into());
+        let (kind, number) =
+            device_of(&device).map_err(|why| format!("{DEVICE_VARIABLE}: {why}"))?;
         match named(DEVICE_PACK_VARIABLE) {
-            Some(elsewhere) if device != CPU => {
+            // The pack there is held to being this prover's device's when
+            // it is attached, which is the one device a name can be for
+            // beyond the CPU.
+            Some(elsewhere) if kind != CPU => {
                 let mut pack = Self::open(pack_dir, build_dir)?;
-                pack.attach_device(Path::new(&elsewhere))
+                pack.attach_device(Path::new(&elsewhere), number)
                     .map_err(|why| format!("{DEVICE_PACK_VARIABLE}: {why}"))?;
-                if pack.device() != Some(device.as_str()) {
-                    return Err(format!(
-                        "{DEVICE_PACK_VARIABLE} names a pack for {}, and {DEVICE_VARIABLE} the \
-                         device {device}",
-                        pack.device().unwrap_or(CPU)
-                    ));
-                }
                 Ok(pack)
             }
             _ => Self::open_on(pack_dir, build_dir, &device)
@@ -947,17 +992,19 @@ impl KernelPack {
     }
 
     /// Adds the kernels of the device's pack in `device_dir` to this pack,
-    /// and opens the device. From then on what the device's pack has a
+    /// and opens the device of this `number`: 0 is a machine's first card,
+    /// and a Mac's one GPU. From then on what the device's pack has a
     /// kernel for is done on the device, at the sizes it has them for.
     ///
     /// Refused: a pack that is not for a device this prover has; one
-    /// compiled for a newer card than the machine's, or written by another
-    /// tinygrad than this pack was; a file of images that is not the one
-    /// the manifest hashed; a kernel this prover does not know, or one
-    /// whose arguments or launch are not what its operation takes. A second
-    /// device's pack is refused too.
-    pub fn attach_device(&mut self, device_dir: &Path) -> Result<(), String> {
-        if let Some((device, _)) = &self.device {
+    /// compiled for a newer card than the one it is opened on, or written
+    /// by another tinygrad than this pack was; a file of images that is not
+    /// the one the manifest hashed; a kernel this prover does not know, or
+    /// one whose arguments or launch are not what its operation takes. A
+    /// second device's pack is refused too, and so are a number the machine
+    /// has no card for and a second card for a process that has one open.
+    pub fn attach_device(&mut self, device_dir: &Path, number: usize) -> Result<(), String> {
+        if let Some((device, ..)) = &self.device {
             return Err(format!("the pack has kernels for {device} already"));
         }
         let Read {
@@ -990,7 +1037,7 @@ impl KernelPack {
             device_dir,
         )?;
         let wanted = wanted_of(&manifest.kernels)?;
-        let card = card::device()?;
+        let card = card::device_on(number)?;
         card.loads(&arch, device_dir)?;
         let images = Arc::new(source);
         for (what, record) in wanted {
@@ -1082,19 +1129,29 @@ impl KernelPack {
                 }
             }
         }
-        self.device = Some((manifest.device.clone(), card.name().to_owned()));
+        self.device = Some((
+            manifest.device.clone(),
+            card.name().to_owned(),
+            card.number(),
+        ));
         Ok(())
     }
 
     /// The device whose pack this one has beside the CPU's, by its name, if
     /// it has one.
     pub fn device(&self) -> Option<&str> {
-        self.device.as_ref().map(|(device, _)| device.as_str())
+        self.device.as_ref().map(|(device, ..)| device.as_str())
     }
 
     /// What that device is, as its driver names it.
     pub fn device_name(&self) -> Option<&str> {
-        self.device.as_ref().map(|(_, name)| name.as_str())
+        self.device.as_ref().map(|(_, name, _)| name.as_str())
+    }
+
+    /// Which of the machine's devices of that name it is: 0 is the first
+    /// card, and `CUDA:1` is number 1.
+    pub fn device_number(&self) -> Option<usize> {
+        self.device.as_ref().map(|&(_, _, number)| number)
     }
 
     /// How much this pack's kernels for a device have done: rows, each

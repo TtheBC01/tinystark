@@ -200,9 +200,54 @@ BACKENDS = (BACKEND_SIMD, BACKEND_TINYGRAD)
 # prover is built with a loader for one of the last two: the Mac's on
 # macOS, and a card's anywhere else. Asked for the other it says so.
 DEVICES = ("CPU", "CUDA", "METAL")
+# The ones a machine may have several of. Each is named with its number
+# after a colon, as tinygrad names them: "CUDA:1" is the second card, and
+# "CUDA" is "CUDA:0", the first.
+NUMBERED_DEVICES = ("CUDA",)
 # Where a model set up for the tinygrad backend keeps its kernel pack, in
 # its directory.
 KERNELS_DIR = "kernels"
+
+
+def device_of(device: str) -> tuple[str, int]:
+    """A device's name as tinygrad has it, taken apart: which of
+    :data:`DEVICES` it is, and its number, which follows a colon and is 0
+    where there is none. ``"CUDA"`` is ``"CUDA:0"``, a machine's first card,
+    and ``"CUDA:1"`` its second.
+
+    A ``ValueError`` for a name that is none of the devices', for what
+    follows a colon and is not a number in digits, and for a number other
+    than 0 on a device a machine has one of. Whether this machine has a card
+    of the number is asked where the card is used."""
+    kind, colon, number = device.partition(":") if isinstance(device, str) else ("", "", "")
+    if kind not in DEVICES or (colon and not (number.isascii() and number.isdigit())):
+        raise ValueError(
+            f"device must be one of {DEVICES}, with a card's number after a colon where it is "
+            f"not the first, as 'CUDA:1', not {device!r}"
+        )
+    number = int(number) if colon else 0
+    if number and kind not in NUMBERED_DEVICES:
+        raise ValueError(f"device {device!r}: {kind} takes no number but 0, a machine having one")
+    return kind, number
+
+
+def devices_of(device: str | tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """The devices named: one name, or several as a tuple of names, which is
+    how tinygrad names several. Each is held to :func:`device_of`.
+
+    A ``ValueError`` for a tuple of none, for a name that is no device's,
+    and for names of more than one kind of device beyond the CPU: a prover
+    has a loader for one."""
+    names = tuple(device) if isinstance(device, (tuple, list)) else (device,)
+    if not names:
+        raise ValueError(f"device must be one of {DEVICES}, or a tuple of them: it names none")
+    kinds = {device_of(name)[0] for name in names} - {"CPU"}
+    if len(kinds) > 1:
+        raise ValueError(
+            f"device {device!r} names {' and '.join(sorted(kinds))}: a prover computes on one "
+            "kind of device beyond the CPU"
+        )
+    return names
 
 
 def default_prover_path() -> Path:
@@ -264,6 +309,20 @@ class Prover:
     and whose prover is one built on macOS. Left out, it is the prover's own
     choice: what ``TINYSTARK_DEVICE`` says, and the CPU when that says
     nothing.
+
+    A machine's cards are numbered from 0, and a card that is not the first
+    is named with its number, as tinygrad names it: ``"CUDA:1"`` is the
+    second, and ``"CUDA"`` is ``"CUDA:0"``. A number the machine has no card
+    for is refused by the prover, which says how many cards there are.
+
+    Several devices are a tuple of names, as tinygrad has them:
+    ``("CUDA:0", "CUDA:1")``, and for every card of a machine
+    ``tuple(f"CUDA:{i}" for i in range(Device["CUDA"].count()))``. ``prove``
+    then makes as many proofs at once as there are names, each in a process
+    of the prover's own on one of the devices: a chain's segments, the
+    largest first, or a model's runs. A device named twice has two proofs at
+    once, which share its memory. The proofs are the same bytes as made in
+    turn. ``setup`` computes on the first device named.
     """
 
     def __init__(
@@ -272,14 +331,16 @@ class Prover:
         *,
         backend: str | None = None,
         kernels: Path | None = None,
-        device: str | None = None,
+        device: str | tuple[str, ...] | None = None,
     ) -> None:
         if backend is not None and backend not in BACKENDS:
             raise ValueError(f"backend must be one of {BACKENDS}, not {backend!r}")
         if kernels is not None and backend != BACKEND_TINYGRAD:
             raise ValueError("kernels are the tinygrad backend's: backend must be 'tinygrad'")
-        if device is not None and device not in DEVICES:
-            raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
+        if device is not None:
+            # One name is that name, as tinygrad has a tuple of one.
+            names = devices_of(device)
+            device = names[0] if len(names) == 1 else names
         if device is not None and backend != BACKEND_TINYGRAD:
             raise ValueError("a device is the tinygrad backend's: backend must be 'tinygrad'")
         self.binary = Path(binary) if binary is not None else default_prover_path()
@@ -297,7 +358,10 @@ class Prover:
         if self.kernels is not None:
             environment["TINYSTARK_KERNEL_PACK"] = str(self.kernels)
         if self.device is not None:
-            environment["TINYSTARK_DEVICE"] = self.device
+            # Several are a list with commas, which is how the prover is
+            # told of them.
+            names = (self.device,) if isinstance(self.device, str) else self.device
+            environment["TINYSTARK_DEVICE"] = ",".join(names)
             # The device's pack is the one beside these kernels.
             environment.pop("TINYSTARK_DEVICE_PACK", None)
         return environment
@@ -371,7 +435,7 @@ def _prover_on(
     *,
     write_kernels: bool,
     matmul: str | None = None,
-    device: str | None = None,
+    device: str | tuple[str, ...] | None = None,
 ) -> Prover:
     """The prover that computes on ``backend`` for the model in ``model_dir``:
     ``prover`` itself where no backend is named, and otherwise its binary on
@@ -382,10 +446,15 @@ def _prover_on(
     tinygrad's code generator runs, or to ask that it is there. A pack is
     written for the model: the prover says what its constraints are, under
     ``matmul``, and the pack has a kernel for each. With a ``device`` other
-    than the CPU, that device's pack is written beside it, or asked for.
+    than the CPU, that device's pack is written beside it, or asked for. A
+    card's pack is compiled for the card named, by its number, and with
+    several cards named for the oldest of them, which every one loads.
     """
-    if device is not None and device not in DEVICES:
-        raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
+    names = () if device is None else devices_of(device)
+    # What the devices are beyond the CPU, which is one kind or none, and
+    # the numbers of those named.
+    numbered = [device_of(name) for name in names if device_of(name)[0] != "CPU"]
+    kind = numbered[0][0] if numbered else None
     if device is not None and backend != BACKEND_TINYGRAD:
         raise ValueError("a device is the tinygrad backend's: backend must be 'tinygrad'")
     if backend is None:
@@ -404,17 +473,22 @@ def _prover_on(
         result = Prover(binary)._run("symbols", str(model_dir), *choice)
         if result.returncode != 0:
             raise ProverError(f"reading the model's constraints failed: {result.stderr.strip()}")
-        kernels.write_pack(pack, kernels.parse_structures(result.stdout), device or kernels.CPU)
+        # A card's kernels are compiled for what that card is. A number the
+        # machine has no card for is refused here, before anything is written.
+        arch = None
+        if kind == kernels.CUDA:
+            arch = kernels.oldest_arch(kernels.cuda_arch(number) for _, number in numbered)
+        kernels.write_pack(pack, kernels.parse_structures(result.stdout), kind or kernels.CPU, arch)
     elif not (pack / kernels.MANIFEST_FILE).is_file():
         raise ProverError(
             f"{model_dir} has no kernels for the tinygrad backend. Set the model up with "
             'backend="tinygrad", which writes them'
         )
-    beside = kernels.DEVICE_DIRECTORIES.get(device or kernels.CPU)
+    beside = kernels.DEVICE_DIRECTORIES.get(kind or kernels.CPU)
     if beside is not None and not (pack / beside / kernels.MANIFEST_FILE).is_file():
         raise ProverError(
-            f"{model_dir} has no kernels for the device {device}. Set the model up with "
-            f'backend="tinygrad" and device="{device}", which writes them'
+            f"{model_dir} has no kernels for the device {kind}. Set the model up with "
+            f'backend="tinygrad" and device="{kind}", which writes them'
         )
     return Prover(binary, backend=backend, kernels=pack, device=device)
 
@@ -427,7 +501,7 @@ def setup(
     matmul: str = MATMUL_CHECK,
     prover: Prover | None = None,
     backend: str | None = None,
-    device: str | None = None,
+    device: str | tuple[str, ...] | None = None,
 ) -> Path:
     """Writes the description to ``model_dir``, computes the model commitment
     and returns the path of ``commitment.json``.
@@ -464,7 +538,11 @@ def setup(
     on the card, and stay there until the prover reads them:
     ``docs/DEVICE_COLUMNS.md``. ``TINYSTARK_DEVICE_MEMORY`` says how many
     bytes of the card they may take; when that is spent, the columns used
-    longest ago are moved back to the prover's memory.
+    longest ago are moved back to the prover's memory. A card that is not
+    the machine's first is named with its number, ``"CUDA:1"``, and the
+    kernels are compiled for that card. With several cards named, as a
+    tuple, they are compiled for the oldest of them, which every one loads,
+    and the commitment is computed on the first.
 
     With ``"METAL"``, on a Mac, the kernels for its GPU are written into
     ``model_dir/kernels/metal``, compiled by the compiler macOS has, and the
@@ -501,7 +579,7 @@ def prove_chain(
     *,
     prover: Prover | None = None,
     backend: str | None = None,
-    device: str | None = None,
+    device: str | tuple[str, ...] | None = None,
 ) -> Path:
     """Proves a chain on the run that :func:`~tinystark.run_chain` wrote
     to ``run_dir``, against the chain set up in ``model_dir``, and returns
@@ -514,7 +592,9 @@ def prove_chain(
     ``Prover().prove(model_dir, *run_dirs)``.
 
     ``backend`` and ``device`` are as :func:`setup` has them. The proofs are
-    the same bytes on any.
+    the same bytes on any. With several devices, a tuple of names, as many
+    segments are proved at once as there are names, each in a process of the
+    prover's on one of the devices, the largest first: :class:`Prover`.
     """
     prover = _prover_on(backend, prover, Path(model_dir), write_kernels=False, device=device)
     result = prover.prove(Path(model_dir), Path(run_dir))
@@ -531,7 +611,7 @@ def prove(
     *,
     prover: Prover | None = None,
     backend: str | None = None,
-    device: str | None = None,
+    device: str | tuple[str, ...] | None = None,
 ) -> Path:
     """Writes the witness to ``run_dir``, proves it against the model in
     ``model_dir`` and returns the path of ``proof.bin``.

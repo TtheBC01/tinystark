@@ -122,6 +122,236 @@ def test_a_stopped_run_goes_on_from_where_it_stopped(made, tmp_path):
     assert verify(prover, model_dir, run)[0] == 0
 
 
+def sizes(made):
+    """How large each segment's proof is, as setup said and as the segments
+    are ordered by when they are handed out: the rows of its tallest column,
+    as a power of two, and the cells it commits to."""
+    said = [line.split() for line in made[3].splitlines()]
+    assert all(line[5:10] == ["committed", "cells,", "the", "tallest", "column"] for line in said), said
+    return [(int(line[10].removeprefix("2^")), int(line[4])) for line in said]
+
+
+def test_a_chain_handed_out_to_two_places_is_the_same_proofs(made, tmp_path, monkeypatch):
+    """With several devices named, a chain's segments are proved two at a
+    time, each in a process of the prover's own. On the SIMD backend a
+    device is the CPU. The proofs are the bytes of the ones made in turn."""
+    _, prover, _, _, _ = made
+    monkeypatch.delenv("TINYSTARK_DEVICE", raising=False)
+    in_turn, turn_runs = copy(made, tmp_path / "turn")
+    assert prover.prove(in_turn, *turn_runs).returncode == 0
+    model_dir, runs = copy(made, tmp_path / "out")
+    monkeypatch.setenv("TINYSTARK_DEVICE", "CPU,CPU")
+    result = prover.prove(model_dir, *runs)
+    assert result.returncode == 0, result.stderr
+    # Each segment once, whichever ended first.
+    assert sorted(result.stdout.splitlines()) == [f"segment {i:03d} of 3 proved on CPU" for i in range(3)]
+    for run, turn_run in zip(runs, turn_runs):
+        assert verify(prover, model_dir, run)[0] == 0
+        assert (run / "proof.bin").read_bytes() == (turn_run / "proof.bin").read_bytes()
+        for index in range(3):
+            ours, theirs = (segment_dir(each, index) / "proof.bin" for each in (run, turn_run))
+            assert ours.read_bytes() == theirs.read_bytes(), index
+    # Proved again, nothing is proved: each segment has its accepted proofs.
+    stamps = [(segment_dir(run, index) / "proof.bin").stat().st_mtime_ns for run in runs for index in range(3)]
+    result = prover.prove(model_dir, *runs)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"segment {i:03d} of 3 proved already" for i in range(3)]
+    assert stamps == [(segment_dir(run, index) / "proof.bin").stat().st_mtime_ns for run in runs for index in range(3)]
+    # A segment with one run's proof lost is proved for that run alone.
+    lost = segment_dir(runs[1], 1) / "proof.bin"
+    lost.unlink()
+    (runs[1] / "proof.bin").unlink()
+    result = prover.prove(model_dir, *runs)
+    assert result.returncode == 0, result.stderr
+    assert sorted(result.stdout.splitlines()) == [
+        "segment 000 of 3 proved already",
+        "segment 001 of 3 proved on CPU",
+        "segment 002 of 3 proved already",
+    ]
+    after = [(segment_dir(run, index) / "proof.bin").stat().st_mtime_ns for run in runs for index in range(3)]
+    assert [new == old for new, old in zip(after, stamps)] == [True, True, True, True, False, True]
+    assert (runs[1] / "proof.bin").read_bytes() == (turn_runs[1] / "proof.bin").read_bytes()
+    # A proof that reads well and is not accepted, another run's, is not
+    # taken for this run's: the segment is proved again for it.
+    other = segment_dir(runs[0], 2) / "proof.bin"
+    own = other.read_bytes()
+    shutil.copy(segment_dir(runs[1], 2) / "proof.bin", other)
+    assert other.read_bytes() != own
+    (runs[0] / "proof.bin").unlink()
+    result = prover.prove(model_dir, *runs)
+    assert result.returncode == 0, result.stderr
+    assert "segment 002 of 3 proved on CPU" in result.stdout.splitlines(), result.stdout
+    assert other.read_bytes() == own
+    assert (runs[0] / "proof.bin").read_bytes() == (turn_runs[0] / "proof.bin").read_bytes()
+    assert verify(prover, model_dir, runs[0])[0] == 0
+    # Setup computes in one process, on the first device named, and the
+    # commitment is the one it was.
+    before = (model_dir / "commitment.json").read_bytes()
+    assert prover.setup(model_dir, "insecure-test").returncode == 0
+    assert (model_dir / "commitment.json").read_bytes() == before
+
+
+def test_a_segment_that_fails_stops_the_handing_out_and_leaves_no_chain_proof(made, tmp_path, monkeypatch):
+    """A process that fails fails the command, which names its segment. No
+    segment is started after it, and no chain proof is written. Proved
+    again with the fault mended, the command goes on from where it
+    stopped."""
+    _, prover, _, _, _ = made
+    monkeypatch.delenv("TINYSTARK_DEVICE", raising=False)
+    in_turn, turn_runs = copy(made, tmp_path / "turn")
+    assert prover.prove(in_turn, turn_runs[0]).returncode == 0
+    model_dir, runs = copy(made, tmp_path / "out")
+    run = runs[0]
+    # The segments are taken largest first: with two places the largest and
+    # the next are begun at once, and the smallest waits for a place. Here
+    # the smallest is not the last, so the two begun are not the first two.
+    size = sizes(made)
+    assert len(set(size)) == 3, size
+    largest, middle, smallest = sorted(range(3), key=lambda index: size[index], reverse=True)
+    assert smallest != 2, size
+
+    def proofs():
+        return {index for index in range(3) if (segment_dir(run, index) / "proof.bin").exists()}
+
+    # Both of the two that are begun fail, at once: their commitments are
+    # gone, which a process reads first. The third is never started,
+    # whichever of the two ends first.
+    monkeypatch.setenv("TINYSTARK_DEVICE", "CPU,CPU")
+    kept = {}
+    for index in (largest, middle):
+        path = segment_dir(model_dir, index) / "commitment.json"
+        kept[path] = path.read_bytes()
+        path.unlink()
+    result = prover.prove(model_dir, run)
+    assert result.returncode == 1 and result.stdout == "", result.stdout
+    for index in (largest, middle):
+        assert f"segment {index:03d}, on CPU: " in result.stderr, result.stderr
+    assert f"segment {smallest:03d}" not in result.stderr, result.stderr
+    assert "run setup first" in result.stderr and "1 more not started" in result.stderr, result.stderr
+    assert proofs() == set() and not (run / "proof.bin").exists()
+    for path, text in kept.items():
+        path.write_bytes(text)
+    # One fails while another is proving: the largest segment's witness is
+    # gone. The command fails and names it; a segment that was being proved
+    # may have been finished, and the smallest may or may not have been
+    # started after it, by which ended first.
+    witness = segment_dir(run, largest) / "witness.npz"
+    gone = witness.read_bytes()
+    witness.unlink()
+    result = prover.prove(model_dir, run)
+    assert result.returncode == 1, result.stdout
+    assert f"segment {largest:03d}, on CPU: " in result.stderr and "witness.npz" in result.stderr, result.stderr
+    assert f"segment {middle:03d}," not in result.stderr and f"segment {smallest:03d}," not in result.stderr
+    assert largest not in proofs() and middle in proofs()
+    assert sorted(result.stdout.splitlines()) == [f"segment {i:03d} of 3 proved on CPU" for i in sorted(proofs())]
+    assert ("1 more not started" in result.stderr) == (smallest not in proofs()), result.stderr
+    assert not (run / "proof.bin").exists()
+    # Mended, what is left is proved and the chain's proof is made. What
+    # was proved is not proved again.
+    done = proofs()
+    stamps = {index: (segment_dir(run, index) / "proof.bin").stat().st_mtime_ns for index in done}
+    witness.write_bytes(gone)
+    result = prover.prove(model_dir, run)
+    assert result.returncode == 0, result.stderr
+    assert sorted(result.stdout.splitlines()) == sorted(
+        f"segment {index:03d} of 3 proved " + ("already" if index in done else "on CPU") for index in range(3)
+    )
+    assert stamps == {index: (segment_dir(run, index) / "proof.bin").stat().st_mtime_ns for index in done}
+    assert (run / "proof.bin").read_bytes() == (turn_runs[0] / "proof.bin").read_bytes()
+    assert verify(prover, model_dir, run)[0] == 0
+    # A segment whose files are not its commitment's fails its process the
+    # same way, and a dishonest prover's flag reaches each process.
+    model_dir, runs = copy(made, tmp_path / "other")
+    weights = segment_dir(model_dir, 1) / "weights.npz"
+    with np.load(weights) as w:
+        arrays = {name: w[name] for name in w.files}
+    name = next(k for k in arrays if k.endswith(".weight"))
+    arrays[name] = arrays[name].copy()
+    arrays[name].flat[0] ^= 1
+    np.savez(weights, **arrays)
+    result = prover.prove(model_dir, runs[0])
+    assert result.returncode == 1
+    assert "segment 001, on CPU: the model files do not match commitment.json" in result.stderr, result.stderr
+    assert not (runs[0] / "proof.bin").exists()
+    result = prover.prove(model_dir, runs[0], allow_commitment_mismatch=True)
+    assert result.returncode == 0, result.stderr
+    code, stdout = verify(prover, model_dir, runs[0])
+    assert code == 1 and stdout.startswith("REJECTED: segment 1:"), stdout
+
+
+def test_a_list_of_devices_is_held_to_and_a_models_runs_are_handed_out(made, tmp_path, monkeypatch):
+    _, prover, _, _, _ = made
+    model_dir, runs = copy(made, tmp_path)
+    # A comma with no name beside it, and on the SIMD backend any device
+    # but the CPU: refused by prove and by setup before anything is done.
+    for names, why in (
+        ("CPU,", "no device's name"),
+        (",CPU", "no device's name"),
+        ("CPU,,CPU", "no device's name"),
+        (",", "no device's name"),
+        ("CPU,CUDA", "unknown device"),
+        ("CUDA:0,CUDA:1", "unknown device"),
+        ("CPU,CPU:1", "unknown device"),
+        ("CPU, CPU", "unknown device"),
+        ("CPU,GPU", "unknown device"),
+    ):
+        monkeypatch.setenv("TINYSTARK_DEVICE", names)
+        for result in (prover.prove(model_dir, runs[0]), prover.setup(model_dir, "insecure-test")):
+            assert result.returncode == 1, (names, result.stdout)
+            assert "TINYSTARK_DEVICE" in result.stderr and why in result.stderr, (names, result.stderr)
+        assert not list(runs[0].glob("**/proof.bin")), names
+    # One name is one device, as it was: on the SIMD backend it is not read.
+    monkeypatch.setenv("TINYSTARK_DEVICE", "CPU")
+    # A model that is not a chain: its runs are the proofs handed out. A
+    # segment is such a model.
+    model, model_runs = segment_dir(model_dir, 0), [segment_dir(run, 0) for run in runs]
+    assert prover.prove(model, *model_runs).returncode == 0
+    in_turn = [(run / "proof.bin").read_bytes() for run in model_runs]
+    for run in model_runs:
+        (run / "proof.bin").unlink()
+    monkeypatch.setenv("TINYSTARK_DEVICE", "CPU,CPU:0,CPU")
+    result = prover.prove(model, *model_runs)
+    assert result.returncode == 0, result.stderr
+    assert sorted(result.stdout.splitlines()) == [
+        f"run {model_runs[0]} proved on CPU",
+        f"run {model_runs[1]} proved on CPU:0",
+    ]
+    assert [(run / "proof.bin").read_bytes() for run in model_runs] == in_turn
+    # One run is made on the first device named.
+    (model_runs[1] / "proof.bin").unlink()
+    monkeypatch.setenv("TINYSTARK_DEVICE", "CPU:0,CPU")
+    result = prover.prove(model, model_runs[1])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"run {model_runs[1]} proved on CPU:0"]
+    assert (model_runs[1] / "proof.bin").read_bytes() == in_turn[1]
+    # A run that cannot be proved fails the command, with which it was.
+    witness = model_runs[0] / "witness.npz"
+    kept = witness.read_bytes()
+    witness.unlink()
+    result = prover.prove(model, *model_runs)
+    assert result.returncode == 1
+    assert f"run {model_runs[0]}, on CPU:0: " in result.stderr and "witness.npz" in result.stderr, result.stderr
+    witness.write_bytes(kept)
+    # A model whose files are not its commitment's is refused by each
+    # process, and a dishonest prover's flag reaches each.
+    weights = model / "weights.npz"
+    with np.load(weights) as w:
+        arrays = {name: w[name] for name in w.files}
+    name = next(k for k in arrays if k.endswith(".weight"))
+    arrays[name] = arrays[name].copy()
+    arrays[name].flat[0] ^= 1
+    np.savez(weights, **arrays)
+    for run in model_runs:
+        (run / "proof.bin").unlink(missing_ok=True)
+    result = prover.prove(model, *model_runs)
+    assert result.returncode == 1
+    assert "the model files do not match commitment.json" in result.stderr, result.stderr
+    assert not any((run / "proof.bin").exists() for run in model_runs)
+    result = prover.prove(model, *model_runs, allow_commitment_mismatch=True)
+    assert result.returncode == 0, result.stderr
+    assert all((run / "proof.bin").exists() for run in model_runs)
+
+
 def test_a_run_whose_segments_do_not_meet_is_not_assembled(made, tmp_path):
     _, prover, chain, _, _ = made
     model_dir, runs = copy(made, tmp_path)

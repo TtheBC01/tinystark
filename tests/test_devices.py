@@ -87,8 +87,34 @@ def test_a_device_is_named_or_left_out(prover_binary, tmp_path):
             st.Prover(prover_binary, backend=name, device="CUDA")
         with pytest.raises(ValueError, match="a device is the tinygrad backend's"):
             st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend=name, device="CPU")
+    # A device's number follows a colon, as tinygrad names devices, and with
+    # none it is 0: "CUDA" is the first card, and "CUDA:1" the second.
+    assert st.bridge.device_of("CUDA") == st.bridge.device_of("CUDA:0") == ("CUDA", 0)
+    assert st.bridge.device_of("CUDA:1") == ("CUDA", 1)
+    assert st.bridge.device_of("CUDA:12") == ("CUDA", 12)
+    assert st.bridge.device_of("CPU") == st.bridge.device_of("CPU:0") == ("CPU", 0)
+    assert st.bridge.device_of("METAL") == st.bridge.device_of("METAL:0") == ("METAL", 0)
+    # What follows the colon is a number in digits, and nothing else.
+    for name in ("CUDA:", "CUDA:x", "CUDA:-1", "CUDA:+1", "CUDA: 1", "CUDA:1:2", "CUDA:1.0", "CUDA:²", ":0"):
+        with pytest.raises(ValueError, match="device must be one of"):
+            st.Prover(prover_binary, backend="tinygrad", device=name)
+        with pytest.raises(ValueError, match="device must be one of"):
+            st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device=name)
+    # A machine has one CPU for the prover and a Mac one GPU: neither has a
+    # number but 0.
+    for name in ("CPU:1", "METAL:1", "METAL:2"):
+        with pytest.raises(ValueError, match="takes no number"):
+            st.Prover(prover_binary, backend="tinygrad", device=name)
+        with pytest.raises(ValueError, match="takes no number"):
+            st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device=name)
+    # A card this machine has not got is refused with how many it has: this
+    # asks for one more than any machine's. The first card is the one
+    # asked about without a number, and with no card it is the default.
+    with pytest.raises(ValueError, match=r"CUDA:4096: this machine has \d+ CUDA cards?, numbered from 0"):
+        kernels.cuda_arch(4096)
+    assert kernels.cuda_arch(0) == kernels.cuda_arch()
     # Named, it is the prover's environment's; left out, nothing is said.
-    for name in ("CUDA", "METAL"):
+    for name in ("CUDA", "METAL", "CUDA:0", "CUDA:1", "CUDA:12", "CPU:0", "METAL:0"):
         prover = st.Prover(prover_binary, backend="tinygrad", kernels=tmp_path, device=name)
         assert prover.device == name and prover._environment()["TINYSTARK_DEVICE"] == name
         assert "TINYSTARK_DEVICE_PACK" not in prover._environment()
@@ -98,9 +124,65 @@ def test_a_device_is_named_or_left_out(prover_binary, tmp_path):
     # A model that was not set up for a device has no kernels for it.
     (tmp_path / "kernels").mkdir()
     (tmp_path / "kernels" / kernels.MANIFEST_FILE).write_text("{}")
-    for name in ("CUDA", "METAL"):
-        with pytest.raises(st.ProverError, match=f"no kernels for the device {name}"):
+    for name in ("CUDA", "METAL", "CUDA:0", "CUDA:1", ("CUDA:0", "CUDA:1"), ("CPU", "METAL")):
+        kind = st.bridge.device_of([one for one in st.bridge.devices_of(name) if one != "CPU"][0])[0]
+        with pytest.raises(st.ProverError, match=f"no kernels for the device {kind}\\. "):
             st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device=name)
+
+
+def test_several_devices_are_a_tuple_of_names(prover_binary, tmp_path):
+    """Several devices are named as tinygrad names them, by a tuple, and the
+    prover is told of them by a list with commas."""
+    several = st.bridge.devices_of
+    assert several("CUDA") == ("CUDA",)
+    assert several(("CUDA:0", "CUDA:1")) == several(["CUDA:0", "CUDA:1"]) == ("CUDA:0", "CUDA:1")
+    # A device named twice, and the CPU beside a card.
+    assert several(("CUDA", "CUDA")) == ("CUDA", "CUDA")
+    assert several(("CPU", "CUDA:1", "CUDA", "CPU")) == ("CPU", "CUDA:1", "CUDA", "CPU")
+    assert several(("METAL", "METAL:0", "CPU")) == ("METAL", "METAL:0", "CPU")
+
+    def prover(device):
+        return st.Prover(prover_binary, backend="tinygrad", kernels=tmp_path, device=device)
+
+    # Each name is held to what one name is, and a list in one string is
+    # not a name.
+    for names in (("CUDA", "GPU"), ("CUDA:0", "CUDA:x"), ("CPU", "CPU:1"), ("METAL", "METAL:1"),
+                  ("CUDA", ""), "CUDA:0,CUDA:1", ("CUDA:0,CUDA:1",), ("CUDA", None), ("CUDA", 1)):  # fmt: skip
+        with pytest.raises(ValueError, match="device must be one of|takes no number"):
+            prover(names)
+        with pytest.raises(ValueError, match="device must be one of|takes no number"):
+            st.prove_chain(tmp_path, tmp_path, prover=st.Prover(prover_binary), backend="tinygrad", device=names)
+    # A tuple of none names none.
+    for names in ((), []):
+        with pytest.raises(ValueError, match="it names none"):
+            prover(names)
+    # A prover has one kind of device beyond the CPU.
+    for names in (("CUDA", "METAL"), ("CPU", "METAL", "CUDA:1")):
+        with pytest.raises(ValueError, match="one kind of device beyond the CPU"):
+            prover(names)
+    # Several are the tinygrad backend's, as one is.
+    with pytest.raises(ValueError, match="a device is the tinygrad backend's"):
+        st.Prover(prover_binary, device=("CPU", "CPU"))
+    # The prover is told of them with commas, in the order given; one name
+    # in a tuple is that name.
+    for names, told in (
+        (("CUDA:0", "CUDA:1"), "CUDA:0,CUDA:1"),
+        (["CUDA", "CUDA"], "CUDA,CUDA"),
+        (("CPU", "CPU", "CPU"), "CPU,CPU,CPU"),
+        (("CUDA:1", "CPU", "CUDA"), "CUDA:1,CPU,CUDA"),
+    ):
+        assert prover(names).device == tuple(names)
+        assert prover(names)._environment()["TINYSTARK_DEVICE"] == told
+        assert "TINYSTARK_DEVICE_PACK" not in prover(names)._environment()
+    assert prover(("CUDA:1",)).device == "CUDA:1"
+    assert prover(("CUDA:1",))._environment()["TINYSTARK_DEVICE"] == "CUDA:1"
+    # Cards of several kinds share kernels compiled for the oldest.
+    assert kernels.oldest_arch(["sm_86"]) == "sm_86"
+    assert kernels.oldest_arch(["sm_86", "sm_80", "sm_120", "sm_89"]) == "sm_80"
+    assert kernels.oldest_arch(iter(["sm_120", "sm_90"])) == "sm_90"
+    for archs in (["sm_86", "Apple9"], ["sm_"], ["86"], ["sm_8.6"]):
+        with pytest.raises(ValueError, match="is not a compute capability"):
+            kernels.oldest_arch(archs)
 
 
 WITHOUT_THE_TOOLKIT = """
@@ -387,17 +469,54 @@ def test_a_proof_made_on_a_card_is_the_same_bytes_and_is_the_cards(card_prover, 
     _, witness = st.run(model, Tensor(x), description)
 
     made = {}
-    for name, how in (("simd", {"backend": "simd"}), ("card", {"backend": "tinygrad", "device": "CUDA"})):
+    ways = (
+        ("simd", {"backend": "simd"}),
+        ("card", {"backend": "tinygrad", "device": "CUDA"}),
+        # The first card by its number, which is the same card.
+        ("card-0", {"backend": "tinygrad", "device": "CUDA:0"}),
+    )
+    for name, how in ways:
         where = tmp_path / name
         commitment = st.setup(description, where / "model", parameters="insecure-test", prover=prover, **how)
         proof = st.prove(description, witness, where / "model", where / "run", prover=prover, **how)
         made[name] = (commitment.read_text(), proof.read_bytes())
-    assert made["card"] == made["simd"]
+    assert made["card"] == made["card-0"] == made["simd"]
+    for file in (kernels.MANIFEST_FILE, kernels.IMAGE_FILE):
+        same = [(tmp_path / name / "model" / "kernels" / "cuda" / file).read_bytes() for name in ("card", "card-0")]
+        assert same[0] == same[1], file
+    pack = tmp_path / "card" / "model" / "kernels"
+    beside = pack / "cuda"
+    # A card this machine has not got is refused, with how many it has: at
+    # setup before a kernel is written, and by the prover before a proof is.
+    import ctypes
+
+    from tinygrad.runtime.autogen import cuda
+
+    count = ctypes.c_int()
+    assert cuda.cuDeviceGetCount(ctypes.byref(count)) == 0 and count.value >= 1
+    beyond, cards = f"CUDA:{count.value}", f"{count.value} card"
+    with pytest.raises(ValueError, match=f"{beyond}: this machine has {count.value} CUDA card"):
+        st.setup(description, tmp_path / "beyond" / "model", parameters="insecure-test", prover=prover,
+                 backend="tinygrad", device=beyond)  # fmt: skip
+    assert not (tmp_path / "beyond" / "model" / "kernels").exists()
+    with pytest.raises(st.ProverError, match=f"{beyond}: the driver has {cards}") as refusal:
+        st.prove(description, witness, tmp_path / "card" / "model", tmp_path / "beyond" / "run",
+                 prover=prover, backend="tinygrad", device=beyond)  # fmt: skip
+    assert "numbered from 0" in str(refusal.value)
+    assert not (tmp_path / "beyond" / "run" / "proof.bin").exists()
+    # The same for a prover run by hand, whose card's pack is named apart.
+    names = ("TINYSTARK_BACKEND", "TINYSTARK_KERNEL_PACK", "TINYSTARK_DEVICE", "TINYSTARK_DEVICE_PACK")
+    values = ("tinygrad", str(pack), beyond, str(beside))
+    for name, value in zip(names, values):
+        monkeypatch.setenv(name, value)
+    result = prover.prove(tmp_path / "card" / "model", tmp_path / "beyond" / "run")
+    for name in names:
+        monkeypatch.delenv(name)
+    assert result.returncode != 0 and f"{beyond}: the driver has {cards}" in result.stderr, result.stderr
+    assert not (tmp_path / "beyond" / "run" / "proof.bin").exists()
     # Setup wrote the card's pack beside the CPU's: what reads a column
     # where it lies on a card, which for this model's small columns is
     # nothing.
-    pack = tmp_path / "card" / "model" / "kernels"
-    beside = pack / "cuda"
     unasked = json.loads((beside / kernels.MANIFEST_FILE).read_text())
     assert unasked["device"] == "CUDA" and unasked["arch"] == nvrtc
     assert {record["operation"] for record in unasked["kernels"]} == {
@@ -485,6 +604,83 @@ def test_a_proof_made_on_a_card_is_the_same_bytes_and_is_the_cards(card_prover, 
             assert not (run / "proof.bin").exists(), (operation, result.stderr)
 
 
+# Two minutes, on a machine with a card: tinygrad writes two packs, and a
+# chain is proved six times.
+@pytest.mark.slow
+@pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
+def test_a_chain_is_handed_out_to_a_card_named_twice_and_is_the_same_proofs(card_prover, tmp_path, nvrtc):
+    """With several devices named, as a tuple, a chain's segments are proved
+    as many at once as there are names, each in a process of the prover's
+    own. A card named twice has two at once, which share its memory. The
+    proofs are the bytes of those made in turn on the SIMD backend."""
+    import ctypes
+    import shutil
+
+    from test_chain import random_stack
+    from tinygrad.runtime.autogen import cuda
+
+    rng = np.random.default_rng(7)
+    model, shape = random_stack(rng)
+    description = st.export(model, shape)
+    total = sum(int(np.prod(s)) for s in description.shapes.values())
+    chain = st.segment(description, max_elements=total // 4 + 1)
+    assert len(chain.segments) >= 4
+    x = rng.integers(-128, 128, size=shape).astype(np.int8)
+    prover = st.Prover(card_prover)
+
+    def proofs(run_dir):
+        files = [run_dir / "proof.bin", *sorted(run_dir.glob("segments/*/proof.bin"))]
+        assert len(files) == 1 + len(chain.segments)
+        return [file.read_bytes() for file in files]
+
+    simd = tmp_path / "simd"
+    commitment = st.setup(chain, simd / "model", parameters="insecure-test", prover=prover, backend="simd")
+    y = st.run_chain(chain, Tensor(x), simd / "run").numpy()
+    st.prove_chain(simd / "model", simd / "run", prover=prover, backend="simd")
+    in_turn = proofs(simd / "run")
+    run = tmp_path / "run"
+    shutil.copytree(simd / "run", run)
+    for proof in run.glob("**/proof.bin"):
+        proof.unlink()
+
+    # Set up for the card named twice: one pack for it, compiled for the
+    # card, and the commitment computed on the first named.
+    twice = ("CUDA:0", "CUDA")
+    model_dir = tmp_path / "card" / "model"
+    ours = st.setup(chain, model_dir, parameters="insecure-test", prover=prover, backend="tinygrad", device=twice)
+    assert ours.read_bytes() == commitment.read_bytes()
+    pack = model_dir / "kernels"
+    assert json.loads((pack / "cuda" / kernels.MANIFEST_FILE).read_text())["arch"] == nvrtc
+    # Every operation of the chain on the card: a pack for columns of 16
+    # values and more, with the constraints of every segment.
+    result = prover._run("symbols", str(model_dir))
+    assert result.returncode == 0, result.stderr
+    kernels.write_pack(pack, kernels.parse_structures(result.stdout), "CUDA", nvrtc, 4, 12)
+    ways = (twice, ("CUDA", "CUDA", "CUDA:0"), ("CPU", "CUDA:0"), ("CPU", "CPU"), "CUDA:0")
+    for number, devices in enumerate(ways):
+        where = tmp_path / f"way-{number}"
+        shutil.copytree(run, where)
+        proof = st.prove_chain(model_dir, where, prover=prover, backend="tinygrad", device=devices)
+        assert proof == where / "proof.bin"
+        assert proofs(where) == in_turn, devices
+        assert st.verify(model_dir / "commitment.json", public_input=x, public_output=y, proof=proof)
+    # A card this machine has not got, among the devices: refused at setup
+    # with how many it has, and by the process that is given it, which
+    # fails the command and leaves no chain proof.
+    count = ctypes.c_int()
+    assert cuda.cuDeviceGetCount(ctypes.byref(count)) == 0 and count.value >= 1
+    beyond = ("CUDA:0", f"CUDA:{count.value}")
+    with pytest.raises(ValueError, match=f"{beyond[1]}: this machine has {count.value} CUDA card"):
+        st.setup(chain, tmp_path / "beyond" / "model", parameters="insecure-test", prover=prover,
+                 backend="tinygrad", device=beyond)  # fmt: skip
+    assert not (tmp_path / "beyond" / "model" / "kernels").exists()
+    where = tmp_path / "way-beyond"
+    shutil.copytree(run, where)
+    with pytest.raises(st.ProverError, match=rf"segment \d\d\d, on {beyond[1]}: .*the driver has {count.value} card"):
+        st.prove_chain(model_dir, where, prover=prover, backend="tinygrad", device=beyond)
+    assert not (where / "proof.bin").exists()
+
+
 @pytest.mark.filterwarnings("ignore::tinystark.InsecureParametersWarning")
 def test_a_device_the_prover_does_not_have_is_refused(card_prover, tmp_path, monkeypatch):
     model, _ = a_model()
@@ -493,15 +689,20 @@ def test_a_device_the_prover_does_not_have_is_refused(card_prover, tmp_path, mon
              backend="tinygrad")  # fmt: skip
     pack = tmp_path / "model" / "kernels"
     prover = st.Prover(card_prover, backend="tinygrad", kernels=pack)
-    for name in ("cuda", "METAL", "GPU"):
+    # Nor is a number that is not one, a number for the CPU, or any number
+    # of a device this prover has not got.
+    for name in ("cuda", "METAL", "GPU", "CUDA:", "CUDA:x", "CUDA:-1", "CUDA:1:2", "CPU:1", "METAL:1"):
         monkeypatch.setenv("TINYSTARK_DEVICE", name)
         result = prover.setup(tmp_path / "model", "insecure-test")
         assert result.returncode != 0 and "unknown device" in result.stderr, (name, result.stderr)
         assert "TINYSTARK_DEVICE" in result.stderr
-    # A card is asked for, and the model was set up for the CPU alone.
-    monkeypatch.setenv("TINYSTARK_DEVICE", "CUDA")
-    result = prover.setup(tmp_path / "model", "insecure-test")
-    assert result.returncode != 0 and "cuda" in result.stderr, result.stderr
+    # A card is asked for, by its number or without, and the model was set
+    # up for the CPU alone.
+    for name in ("CUDA", "CUDA:0", "CUDA:1"):
+        monkeypatch.setenv("TINYSTARK_DEVICE", name)
+        result = prover.setup(tmp_path / "model", "insecure-test")
+        assert result.returncode != 0 and "cuda" in result.stderr, (name, result.stderr)
     # The CPU is every prover's.
-    monkeypatch.setenv("TINYSTARK_DEVICE", "CPU")
-    assert prover.setup(tmp_path / "model", "insecure-test").returncode == 0
+    for name in ("CPU", "CPU:0"):
+        monkeypatch.setenv("TINYSTARK_DEVICE", name)
+        assert prover.setup(tmp_path / "model", "insecure-test").returncode == 0, name

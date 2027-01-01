@@ -59,6 +59,10 @@ pub(super) const LANGUAGE: &str = "PTX";
 /// Whether memory of the host's is lent to this device: a card's memory is
 /// its own.
 pub(super) const LENDS: bool = false;
+/// Whether a machine may have several of this device, each named by its
+/// number after a colon, as tinygrad names them: `CUDA:1` is the second
+/// card.
+pub(super) const NUMBERED: bool = true;
 
 /// Whether `words` values of the host's memory are enough to be lent:
 /// none is, to a card.
@@ -184,6 +188,7 @@ macro_rules! driver {
 driver! {
     init: "cuInit", unsafe extern "C" fn(c_uint) -> Status;
     device_get: "cuDeviceGet", unsafe extern "C" fn(*mut c_int, c_int) -> Status;
+    device_get_count: "cuDeviceGetCount", unsafe extern "C" fn(*mut c_int) -> Status;
     device_get_name: "cuDeviceGetName", unsafe extern "C" fn(*mut c_char, c_int, c_int) -> Status;
     device_compute_capability: "cuDeviceComputeCapability", unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> Status;
     ctx_create: "cuCtxCreate_v2", unsafe extern "C" fn(*mut Context, c_uint, c_int) -> Status;
@@ -238,8 +243,10 @@ struct State {
 
 /// A card with a context of the prover's on it.
 pub(super) struct Device {
-    driver: Driver,
+    driver: &'static Driver,
     context: super::Shared<Context>,
+    /// Which of the machine's cards this is, as the driver numbers them.
+    number: usize,
     name: String,
     /// The card's compute capability, as the compiler names it: 86 for 8.6.
     capability: u32,
@@ -268,20 +275,82 @@ unsafe impl Send for Device {}
 // SAFETY: as above.
 unsafe impl Sync for Device {}
 
+/// What a process's columns may take of a card that has `free` bytes free
+/// and is shared by `sharers` processes, this one among them: its part of
+/// what is free, less the margin, which each process needs for itself.
+fn room(free: usize, sharers: usize) -> usize {
+    (free / sharers.max(1)).saturating_sub(MARGIN_BYTES)
+}
+
+static DRIVER_STARTED: OnceLock<Result<Driver, String>> = OnceLock::new();
 static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
 
-/// The machine's first card, with the context this process uses it through,
-/// made the first time it is asked for and kept until the process ends.
-pub(super) fn device() -> Result<&'static Device, String> {
-    DEVICE
-        .get_or_init(Device::open)
+/// The driver, opened and started the first time it is asked for.
+fn driver() -> Result<&'static Driver, String> {
+    DRIVER_STARTED
+        .get_or_init(|| {
+            let driver = Driver::open()?;
+            // SAFETY: the driver's own first call, which takes flags that
+            // are none.
+            let status = unsafe { (driver.init)(0) };
+            driver.check(status, "starting the driver")?;
+            Ok(driver)
+        })
         .as_ref()
         .map_err(|why| why.clone())
 }
 
+/// How many cards the driver has for this process.
+pub(super) fn count() -> Result<usize, String> {
+    let driver = driver()?;
+    let mut cards: c_int = 0;
+    // SAFETY: the driver writes a count to the place it is given.
+    let status = unsafe { (driver.device_get_count)(&mut cards) };
+    driver.check(status, "asking how many cards there are")?;
+    Ok(cards.max(0) as usize)
+}
+
+/// This process's card, with the context the process uses it through: the
+/// one [`device_on`] opened, and the machine's first where none was. It is
+/// kept until the process ends.
+pub(super) fn device() -> Result<&'static Device, String> {
+    DEVICE
+        .get_or_init(|| Device::open(0))
+        .as_ref()
+        .map_err(|why| why.clone())
+}
+
+/// The card of this `number`, as this process's card: opened the first time
+/// one is asked for.
+///
+/// Refused: a number the machine has no card for, with how many it has; and
+/// a second card, for a process that has one open. A process has one card.
+pub(super) fn device_on(number: usize) -> Result<&'static Device, String> {
+    // Asked before anything is opened: a number refused is not then what
+    // this process is left with for a card.
+    let cards = count()?;
+    if number >= cards {
+        return Err(format!(
+            "{NAME}:{number}: the driver has {cards} {} for this process, numbered from 0",
+            if cards == 1 { "card" } else { "cards" }
+        ));
+    }
+    let device = DEVICE
+        .get_or_init(|| Device::open(number))
+        .as_ref()
+        .map_err(|why| why.clone())?;
+    if device.number != number {
+        return Err(format!(
+            "{NAME}:{number}: this process has {NAME}:{} open, and a process has one card",
+            device.number
+        ));
+    }
+    Ok(device)
+}
+
 impl Device {
-    fn open() -> Result<Self, String> {
-        let driver = Driver::open()?;
+    fn open(number: usize) -> Result<Self, String> {
+        let driver = driver()?;
         let (mut card, mut context): (c_int, Context) = (0, std::ptr::null_mut());
         let (mut major, mut minor): (c_int, c_int) = (0, 0);
         let mut name = [0 as c_char; 128];
@@ -289,8 +358,10 @@ impl Device {
         // says it writes, which outlive the call; the name's place is given
         // with its length, and the driver ends what it writes with a zero.
         let name = unsafe {
-            driver.check((driver.init)(0), "starting the driver")?;
-            driver.check((driver.device_get)(&mut card, 0), "finding a card")?;
+            driver.check(
+                (driver.device_get)(&mut card, number as c_int),
+                "finding the card",
+            )?;
             driver.check(
                 (driver.device_compute_capability)(&mut major, &mut minor, card),
                 "asking the card what it is",
@@ -312,13 +383,14 @@ impl Device {
         Ok(Self {
             driver,
             context: super::Shared(context),
+            number,
             name,
             capability: (major * 10 + minor) as u32,
             state: Mutex::new(State {
                 spare: BTreeMap::new(),
                 spare_bytes: 0,
                 constants: BTreeMap::new(),
-                columns: resident::Registry::new(free.saturating_sub(MARGIN_BYTES))?,
+                columns: resident::Registry::new(room(free, crate::handout::sharers()?))?,
             }),
             failure: Mutex::new(None),
             dropped: Mutex::new(Vec::new()),
@@ -333,6 +405,11 @@ impl Device {
     /// The card's name, as its driver gives it.
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Which of the machine's cards it is, as the driver numbers them.
+    pub(super) fn number(&self) -> usize {
+        self.number
     }
 
     /// Whether this card loads kernels compiled for `arch`: a card loads
@@ -1118,6 +1195,28 @@ mod tests {
         assert!(!start.further(8).overlaps(start, 8));
         // And none of no words does.
         assert!(!start.overlaps(start, 0));
+    }
+
+    /// A card's columns may take what is free less the margin, and on a
+    /// card that several processes share, each one's part of what is free
+    /// less a margin of its own: together they leave each its margin.
+    #[test]
+    fn a_shared_cards_room_is_a_part_of_what_is_free_less_a_margin_each() {
+        const GB: usize = 1 << 30;
+        assert_eq!(super::MARGIN_BYTES, 2 * GB);
+        assert_eq!(super::room(10 * GB, 1), 8 * GB);
+        assert_eq!(super::room(10 * GB, 2), 3 * GB);
+        assert_eq!(super::room(10 * GB, 3), 10 * GB / 3 - 2 * GB);
+        assert_eq!(super::room(48 * GB, 4), 10 * GB);
+        for sharers in 1..=8 {
+            let each = super::room(48 * GB, sharers);
+            assert!(sharers * (each + super::MARGIN_BYTES) <= 48 * GB);
+        }
+        // Where a part is less than the margin there is no room, and
+        // every column is moved out as soon as it is made.
+        assert_eq!(super::room(10 * GB, 5), 0);
+        assert_eq!(super::room(GB, 1), 0);
+        assert_eq!(super::room(0, 3), 0);
     }
 
     /// A copy on the card is of one stretch to another that shares no word

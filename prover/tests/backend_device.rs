@@ -52,7 +52,7 @@ use stwo::prover::{AccumulationOps, CommitmentSchemeProver, CommitmentTreeProver
 use tinystark_prover::air::Bus;
 use tinystark_prover::backend::{ProverBackend, TinygradBackend};
 use tinystark_prover::kernels::{
-    DeviceColumns, Direction, Fold, KernelPack, DEVICE, DEVICE_VARIABLE, LARGE_BYTES,
+    device_of, DeviceColumns, Direction, Fold, KernelPack, DEVICE, DEVICE_VARIABLE, LARGE_BYTES,
 };
 use tinystark_prover::prove::{Entry, Num, Val};
 
@@ -66,7 +66,9 @@ static CARD: Mutex<()> = Mutex::new(());
 /// where the environment names no device.
 fn device(test: &str) -> Option<(Arc<KernelPack>, MutexGuard<'static, ()>)> {
     match std::env::var(DEVICE_VARIABLE) {
-        Ok(device) if !device.trim().is_empty() && device != "CPU" => {}
+        Ok(device)
+            if !device.trim().is_empty()
+                && device_of(&device).is_ok_and(|(kind, _)| kind != "CPU") => {}
         _ => {
             eprintln!("{test}: not run, {DEVICE_VARIABLE} names no device");
             return None;
@@ -1770,6 +1772,81 @@ fn a_tree_opened_at_the_queries_has_each_columns_rows_read_together() {
             (count as u64 - 1) * launches
         );
     }
+}
+
+/// Prints the room this process's columns were given on the device when it
+/// was opened. It is run by the test after it, in a process of its own:
+/// the tests here change the room, and a device is opened once.
+#[test]
+#[ignore = "run by a_process_that_shares_a_device_takes_its_part_of_the_room"]
+fn the_room_a_process_is_opened_with() {
+    let Some((kernels, _alone)) = device("the_room_a_process_is_opened_with") else {
+        return;
+    };
+    println!("\nROOM {}", counted(&kernels).budget);
+}
+
+#[test]
+fn a_process_that_shares_a_device_takes_its_part_of_the_room() {
+    use tinystark_prover::handout::SHARERS_VARIABLE;
+    use tinystark_prover::kernels::DEVICE_MEMORY_VARIABLE;
+
+    let test = "a_process_that_shares_a_device_takes_its_part_of_the_room";
+    let Some((_kernels, _alone)) = device(test) else {
+        return;
+    };
+    // This test's own program, run for the one test that prints the room,
+    // told that so many processes share the device, or told nothing.
+    let room = |sharers: Option<&str>| -> Result<usize, String> {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "the_room_a_process_is_opened_with"]);
+        command.args(["--ignored", "--nocapture", "--test-threads", "1"]);
+        command.env_remove(SHARERS_VARIABLE);
+        if let Some(sharers) = sharers {
+            command.env(SHARERS_VARIABLE, sharers);
+        }
+        let output = command.output().unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        let said = printed.lines().find_map(|line| line.strip_prefix("ROOM "));
+        match (output.status.success(), said) {
+            (true, Some(room)) => Ok(room.trim().parse().unwrap()),
+            _ => Err(printed + &String::from_utf8_lossy(&output.stderr)),
+        }
+    };
+    let (alone, one) = (room(None).unwrap(), room(Some("1")).unwrap());
+    let (two, three) = (room(Some("2")).unwrap(), room(Some("3")).unwrap());
+    // What is not a number of processes is refused, and no device opened.
+    for sharers in ["0", "two", "-1"] {
+        let why = room(Some(sharers)).unwrap_err();
+        assert!(why.contains(SHARERS_VARIABLE), "{sharers}: {why}");
+    }
+    // Where the room is said outright it is what was said, shared or not.
+    if let Ok(said) = std::env::var(DEVICE_MEMORY_VARIABLE) {
+        let said: usize = said.trim().parse().unwrap();
+        assert_eq!([alone, one, two, three], [said; 4]);
+        return;
+    }
+    // What a device has free moves a little between one process and the
+    // next: a sixteenth of a gigabyte is allowed for it.
+    let near = |a: usize, b: usize| a.abs_diff(b) <= 1 << 26;
+    assert!(near(alone, one), "{alone} alone, {one} told it is alone");
+    assert!(
+        alone > 0,
+        "the device has no room: these figures say nothing"
+    );
+    assert!(two < alone && three < two, "{alone}, {two}, {three}");
+    if three == 0 {
+        // A part smaller than a process's margin is no room at all.
+        return;
+    }
+    // A process has a part of what the device has to give, less what it
+    // keeps back for itself, which is the same for each: nothing, where a
+    // device's memory is the host's. So what the device has to give is
+    // twice what two lose against one alone, and one and a half times what
+    // three lose; and it is no less than one alone takes.
+    let (by_two, by_three) = (2 * (alone - two), (alone - three) / 2 * 3);
+    assert!(near(by_two, by_three), "{alone}, {two}, {three}");
+    assert!(by_two + (1 << 26) >= alone, "{alone}, {two}");
 }
 
 /// Not a test of anything: prints what a commitment takes, for columns of
