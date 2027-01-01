@@ -3795,6 +3795,35 @@ Built on 2026-12-31. The report is in `docs/MULTI_GPU.md`.
 - **On the 3080 two at once is slower than in turn**, 116 seconds for SmolLM2's chain against
   88. Measured twice, in passing. Step 3 is where two at once is measured.
 
+## Several cards, step 3, several at once on this machine
+
+Measured on 2027-01-01. The tables are in `docs/MULTI_GPU.md`.
+
+- **On this machine several at once gain nothing**, and the plan had said they might not.
+  Through the 3080 two at once are 0.8 to 0.9 of the proofs in turn; on the processor 1.0
+  to 1.1. Neither is the handing out's doing: the card does not hold two proofs, and the
+  processor has eight cores.
+- **The plan left the rule for threads to this step, and it came out one way.** Divided is
+  quicker in every row, by 5 to 15 parts in a hundred here, and no different on the rented
+  machine. I had no guess before it: the rented machine's rows had said it did not matter.
+- **The room is most of what sharing a small card costs.** I had read step 2's 116 seconds
+  as two processes in each other's way. One proof by itself with the room it has as one of
+  two takes 10.1 seconds where 5.7. Being two then adds less than the room did.
+- **Sixteen threads on eight cores.** One proof through the card is quicker with 8 threads
+  than with 16, 5.25 seconds against 5.71, twice over. On the processor's ways it is slower
+  with 8. Not looked into: it is one proof's matter and not this plan's.
+- **The handing out moved into the library in this step.** To hold the rule for threads to
+  a test, the command's part had to be reachable without a prover, so what ran the
+  processes went from `main.rs` to `handout.rs` with the runner passed in. What it says of
+  a failure is unchanged, and is tested there now as well as from Python.
+- **A timing was disturbed by my own build.** I compiled a test while the last run of the
+  chain's timing was going: three at once read 109.8 seconds. Run again alone it is 102.1.
+  Both are in the measurements file, named.
+- **What the user set for threads is read in a process of its own in its test.** A test
+  cannot set the variable for itself without setting it for the tests running beside it.
+- **Not measured**: two at once of the chain's two largest segments on the processor, which
+  would want some 50 GB of the machine's 60; a processor of more cores; two cards.
+
 ## The tinygrad backend, a reading on the card
 
 On 2026-12-25, [a reading on this machine's card](TINYGRAD_BACKEND.md#a-reading-on-this-machines-card),

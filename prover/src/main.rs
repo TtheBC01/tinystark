@@ -498,51 +498,22 @@ fn proved(commitment: &Commitment, run_dir: &Path) -> bool {
     }
 }
 
-/// Proves each of `units`, a model's directory with the runs to prove it
-/// on, in a process of its own on one of `slots`, as many at once as there
-/// are places (`handout.rs`). `said` is what a unit is called in what is
-/// printed. When one fails the others being made are finished, no other is
-/// started, and the error says which failed, in its own words.
+/// Proves each of `units` in a process of this program on one of `slots`,
+/// as many at once as there are places, the processes dividing this
+/// machine's threads: `handout.rs`. `said` is told of each that is proved.
 #[cfg(feature = "prover")]
 fn prove_elsewhere(
-    units: &[(String, PathBuf, Vec<PathBuf>)],
+    units: &[tinystark_prover::handout::Unit],
     slots: &[tinystark_prover::handout::Slot],
     allow_mismatch: bool,
     said: impl Fn(&str, &str) + Sync,
 ) -> Result<(), String> {
-    use tinystark_prover::handout::{child, hand_out, run};
+    use tinystark_prover::handout::{prove_each, run, Threads};
 
     let program = std::env::current_exe()
         .map_err(|why| format!("this program does not know where it is, to start itself: {why}"))?;
-    let outcomes = hand_out(units.len(), slots.len(), |unit, slot| {
-        let (name, model_dir, run_dirs) = &units[unit];
-        run(&mut child(
-            &program,
-            model_dir,
-            run_dirs,
-            allow_mismatch,
-            &slots[slot],
-        ))?;
-        said(name, &slots[slot].name);
-        Ok(())
-    });
-    let failed: Vec<String> = outcomes
-        .iter()
-        .zip(units)
-        .filter_map(|(outcome, (name, ..))| match outcome {
-            Some((slot, Err(why))) => Some(format!("{name}, on {}: {why}", slots[*slot].name)),
-            _ => None,
-        })
-        .collect();
-    if failed.is_empty() {
-        return Ok(());
-    }
-    let left = outcomes.iter().filter(|outcome| outcome.is_none()).count();
-    let unstarted = match left {
-        0 => String::new(),
-        _ => format!("\n{left} more not started"),
-    };
-    Err(failed.join("\n") + &unstarted)
+    let threads = Threads::here();
+    prove_each(&program, units, slots, allow_mismatch, &threads, run, said)
 }
 
 #[cfg(feature = "prover")]

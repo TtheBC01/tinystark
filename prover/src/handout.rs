@@ -12,6 +12,10 @@
 //! - **A device named twice is two proofs at once on it.** Each process on
 //!   a shared card is told how many share it, [`SHARERS_VARIABLE`], and
 //!   lets its columns take that part of the card.
+//! - **The processes divide the threads.** Each is given an equal part of
+//!   the machine's, [`THREADS_VARIABLE`], unless the user has said how many
+//!   a process takes. Two proofs at once, each with every thread, were
+//!   slower on the machine this was measured on than two with half each.
 //! - **A process that fails stops the handing out.** The proofs that are
 //!   being made are finished, no other is started, and the caller is told
 //!   which failed and which were never started.
@@ -38,6 +42,9 @@ pub const DEVICE_VARIABLE: &str = "TINYSTARK_DEVICE";
 /// user's: `TINYSTARK_DEVICE_MEMORY` is, and where that is set it is what
 /// a process goes by.
 pub const SHARERS_VARIABLE: &str = "TINYSTARK_DEVICE_SHARERS";
+/// The environment variable by which a process is told how many threads to
+/// compute on: the proof library's pool reads it, and so does this prover.
+pub const THREADS_VARIABLE: &str = "RAYON_NUM_THREADS";
 /// The flag of `prove` that proves against a commitment the model's files
 /// do not match, which a process is given when the command was.
 pub const MISMATCH_FLAG: &str = "--allow-commitment-mismatch";
@@ -191,15 +198,104 @@ where
         .outcomes
 }
 
+/// What the threads are divided from: what the user has said of how many a
+/// process takes, by [`THREADS_VARIABLE`], and how many the machine has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Threads {
+    pub said: Option<String>,
+    pub available: usize,
+}
+
+impl Threads {
+    /// Those of this process's environment and this machine.
+    pub fn here() -> Self {
+        Self {
+            said: std::env::var(THREADS_VARIABLE).ok(),
+            available: std::thread::available_parallelism().map_or(1, usize::from),
+        }
+    }
+
+    /// How many threads each of `places` processes at work at once is
+    /// given: an equal part of the machine's, and one at least. Nothing
+    /// where the user has said how many a process takes, which each then
+    /// goes by as it finds it.
+    pub fn each(&self, places: usize) -> Option<usize> {
+        match self.said.as_deref().map(str::trim) {
+            Some(said) if !said.is_empty() => None,
+            _ => Some((self.available / places.max(1)).max(1)),
+        }
+    }
+}
+
+/// One proof to hand out: what it is called in what is printed, the
+/// model's directory, and the runs to prove it on.
+pub type Unit = (String, PathBuf, Vec<PathBuf>);
+
+/// Proves each of `units` in a process of `program`, which is this one, on
+/// one of `slots`, as many at once as there are places, the units in the
+/// order given. `run` runs a process's command to its end, which is
+/// [`run`] but for a test, and `said` is told of each unit that is proved,
+/// and the device it was proved on.
+///
+/// The processes at work at once divide the threads: as many as there are
+/// places, or units where those are fewer. When one fails the others being
+/// made are finished and no other is started; the error says each that
+/// failed, the device it was on and its own words, and how many were never
+/// started.
+pub fn prove_each(
+    program: &Path,
+    units: &[Unit],
+    slots: &[Slot],
+    allow_mismatch: bool,
+    threads: &Threads,
+    run: impl Fn(&mut Command) -> Result<(), String> + Sync,
+    said: impl Fn(&str, &str) + Sync,
+) -> Result<(), String> {
+    let each = threads.each(slots.len().min(units.len()));
+    let outcomes = hand_out(units.len(), slots.len(), |unit, slot| {
+        let (name, model_dir, run_dirs) = &units[unit];
+        let slot = &slots[slot];
+        run(&mut child(
+            program,
+            model_dir,
+            run_dirs,
+            allow_mismatch,
+            slot,
+            each,
+        ))?;
+        said(name, &slot.name);
+        Ok(())
+    });
+    let failed: Vec<String> = outcomes
+        .iter()
+        .zip(units)
+        .filter_map(|(outcome, (name, ..))| match outcome {
+            Some((slot, Err(why))) => Some(format!("{name}, on {}: {why}", slots[*slot].name)),
+            _ => None,
+        })
+        .collect();
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let left = outcomes.iter().filter(|outcome| outcome.is_none()).count();
+    let unstarted = match left {
+        0 => String::new(),
+        _ => format!("\n{left} more not started"),
+    };
+    Err(failed.join("\n") + &unstarted)
+}
+
 /// The command that proves the model in `model_dir` on each of `run_dirs`
 /// in a process of its own, on the device of `slot`: this program's own
-/// `prove`, given one device's name, which it then does itself.
+/// `prove`, given one device's name, which it then does itself. With
+/// `threads`, it is told to compute on that many.
 pub fn child(
     program: &Path,
     model_dir: &Path,
     run_dirs: &[PathBuf],
     allow_mismatch: bool,
     slot: &Slot,
+    threads: Option<usize>,
 ) -> Command {
     let mut command = Command::new(program);
     command.arg("prove").arg(model_dir).args(run_dirs);
@@ -211,6 +307,9 @@ pub fn child(
     command.env_remove(SHARERS_VARIABLE);
     if slot.sharers > 1 {
         command.env(SHARERS_VARIABLE, slot.sharers.to_string());
+    }
+    if let Some(threads) = threads {
+        command.env(THREADS_VARIABLE, threads.to_string());
     }
     command.stdin(Stdio::null());
     command
@@ -591,6 +690,7 @@ mod tests {
             &runs,
             false,
             &alone,
+            None,
         );
         assert_eq!(command.get_program(), "prover");
         assert_eq!(
@@ -606,6 +706,8 @@ mod tests {
         // Alone on its device it is told of no sharing, whatever this
         // process was told of its own.
         assert_eq!(told(&command, SHARERS_VARIABLE), Some(None));
+        // And of no number of threads: it finds what this process has.
+        assert_eq!(told(&command, THREADS_VARIABLE), None);
         let shared = Slot {
             name: "CUDA".into(),
             sharers: 3,
@@ -616,6 +718,7 @@ mod tests {
             &runs[..1],
             true,
             &shared,
+            Some(8),
         );
         assert_eq!(
             args(&command),
@@ -623,6 +726,190 @@ mod tests {
         );
         assert_eq!(told(&command, DEVICE_VARIABLE), Some(Some("CUDA".into())));
         assert_eq!(told(&command, SHARERS_VARIABLE), Some(Some("3".into())));
+        assert_eq!(told(&command, THREADS_VARIABLE), Some(Some("8".into())));
+    }
+
+    #[test]
+    fn the_processes_at_work_at_once_divide_the_threads() {
+        let threads = |said: Option<&str>, available| Threads {
+            said: said.map(str::to_owned),
+            available,
+        };
+        // An equal part each, rounded down, and one at least.
+        assert_eq!(threads(None, 16).each(1), Some(16));
+        assert_eq!(threads(None, 16).each(2), Some(8));
+        assert_eq!(threads(None, 16).each(3), Some(5));
+        assert_eq!(threads(None, 14).each(4), Some(3));
+        assert_eq!(threads(None, 2).each(4), Some(1));
+        assert_eq!(threads(None, 1).each(1), Some(1));
+        assert_eq!(threads(None, 8).each(0), Some(8));
+        // Said to be nothing is not said.
+        assert_eq!(threads(Some(""), 16).each(2), Some(8));
+        assert_eq!(threads(Some(" "), 16).each(2), Some(8));
+        // What the user has said a process takes is left as it is.
+        assert_eq!(threads(Some("4"), 16).each(2), None);
+        assert_eq!(threads(Some("16"), 16).each(8), None);
+        // Here, it is this machine's threads and what this process's
+        // environment says.
+        let here = Threads::here();
+        let machine = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(here.available, machine);
+        assert_eq!(here.said, std::env::var(THREADS_VARIABLE).ok());
+        assert_eq!(THREADS_VARIABLE, "RAYON_NUM_THREADS");
+    }
+
+    #[test]
+    fn what_the_user_said_of_the_threads_is_read_from_the_environment() {
+        // The test before this one, in a process of its own that is told
+        // a number of threads: it holds what is read to what was said.
+        let told = |threads: &str| {
+            let name = "handout::tests::the_processes_at_work_at_once_divide_the_threads";
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", name, "--test-threads", "1"]);
+            command.env(THREADS_VARIABLE, threads);
+            let output = command.output().unwrap();
+            let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(
+                printed.contains("1 passed") || !output.status.success(),
+                "{printed}"
+            );
+            output.status.success()
+        };
+        assert!(told("3"));
+        assert!(told("16"));
+    }
+
+    /// What [`prove_each`] asked to be run, with `fails` failing: each
+    /// command's model, device, threads and flag, sorted by model, what it
+    /// returned, and what it said.
+    #[allow(clippy::type_complexity)]
+    fn proved_each(
+        units: usize,
+        slots: &[Slot],
+        threads: &Threads,
+        allow_mismatch: bool,
+        fails: &[usize],
+    ) -> (
+        Result<(), String>,
+        Vec<(String, String, Option<String>, bool)>,
+        Vec<String>,
+    ) {
+        let named: Vec<Unit> = (0..units)
+            .map(|unit| {
+                let runs = vec![PathBuf::from(format!("run/{unit}"))];
+                (
+                    format!("unit {unit}"),
+                    PathBuf::from(format!("model/{unit}")),
+                    runs,
+                )
+            })
+            .collect();
+        let (ran, said) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let result = prove_each(
+            Path::new("prover"),
+            &named,
+            slots,
+            allow_mismatch,
+            threads,
+            |command| {
+                let args: Vec<String> = command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                let told = |variable: &str| {
+                    command
+                        .get_envs()
+                        .find(|(name, _)| *name == variable)
+                        .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+                };
+                assert_eq!(command.get_program(), "prover");
+                assert_eq!(args[0], "prove");
+                let flagged = args.last().map(String::as_str) == Some(MISMATCH_FLAG);
+                ran.lock().unwrap().push((
+                    args[1].clone(),
+                    told(DEVICE_VARIABLE).unwrap(),
+                    told(THREADS_VARIABLE),
+                    flagged,
+                ));
+                let unit: usize = args[1].strip_prefix("model/").unwrap().parse().unwrap();
+                assert_eq!(args[2], format!("run/{unit}"));
+                match fails.contains(&unit) {
+                    true => Err(format!("unit {unit} could not be proved")),
+                    false => Ok(()),
+                }
+            },
+            |name, device| said.lock().unwrap().push(format!("{name} on {device}")),
+        );
+        let (mut ran, mut said) = (ran.into_inner().unwrap(), said.into_inner().unwrap());
+        ran.sort();
+        said.sort();
+        (result, ran, said)
+    }
+
+    #[test]
+    fn each_proof_is_a_process_with_a_device_and_its_part_of_the_threads() {
+        let slot = |name: &str| Slot {
+            name: name.into(),
+            sharers: 1,
+        };
+        let sixteen = Threads {
+            said: None,
+            available: 16,
+        };
+        // Five proofs in two places: each process has half the threads,
+        // each proof is run once, and each is said when it is proved.
+        let two = [slot("CUDA:0"), slot("CUDA:1")];
+        let (result, ran, said) = proved_each(5, &two, &sixteen, false, &[]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(ran.len(), 5);
+        for (unit, (model, device, threads, flagged)) in ran.iter().enumerate() {
+            assert_eq!(model, &format!("model/{unit}"));
+            assert!(device == "CUDA:0" || device == "CUDA:1");
+            assert_eq!((threads.as_deref(), *flagged), (Some("8"), false));
+        }
+        assert_eq!((ran[0].1.as_str(), ran[1].1.as_str()), ("CUDA:0", "CUDA:1"));
+        assert_eq!(said.len(), 5);
+        assert!(said.contains(&"unit 0 on CUDA:0".to_owned()) && said[4].starts_with("unit 4 on "));
+        // Two proofs in three places are two at work at once, not three:
+        // they have half the threads each. And the flag reaches each.
+        let three = [slot("CPU"), slot("CPU"), slot("CPU")];
+        let (result, ran, _) = proved_each(2, &three, &sixteen, true, &[]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(ran.len(), 2);
+        for (_, _, threads, flagged) in &ran {
+            assert_eq!((threads.as_deref(), *flagged), (Some("8"), true));
+        }
+        // One proof has them all; seven in three places a third each.
+        let (_, ran, _) = proved_each(1, &three, &sixteen, false, &[]);
+        assert_eq!(ran[0].2.as_deref(), Some("16"));
+        let (_, ran, _) = proved_each(7, &three, &sixteen, false, &[]);
+        assert!(ran.iter().all(|run| run.2.as_deref() == Some("5")));
+        // What the user said a process takes is not said again.
+        let said_four = Threads {
+            said: Some("4".into()),
+            available: 16,
+        };
+        let (_, ran, _) = proved_each(5, &two, &said_four, false, &[]);
+        assert!(ran.len() == 5 && ran.iter().all(|run| run.2.is_none()));
+        // A proof that fails in one place: it is named with its device and
+        // its own words, what was not started is counted, and what was
+        // proved was said.
+        let one = [slot("CUDA:0")];
+        let (result, ran, said) = proved_each(5, &one, &sixteen, false, &[1]);
+        let why = "unit 1, on CUDA:0: unit 1 could not be proved\n3 more not started";
+        assert_eq!(result, Err(why.to_owned()));
+        assert_eq!((ran.len(), said), (2, vec!["unit 0 on CUDA:0".to_owned()]));
+        // The last one failing leaves none unstarted, and nothing is said
+        // of any.
+        let (result, ..) = proved_each(3, &one, &sixteen, false, &[2]);
+        let why = "unit 2, on CUDA:0: unit 2 could not be proved";
+        assert_eq!(result, Err(why.to_owned()));
+        // Two that fail at once are both named, in the units' order.
+        let (result, ran, said) = proved_each(4, &two, &sixteen, false, &[0, 1]);
+        let why = "unit 0, on CUDA:0: unit 0 could not be proved\n\
+                   unit 1, on CUDA:1: unit 1 could not be proved\n2 more not started";
+        assert_eq!(result, Err(why.to_owned()));
+        assert!(ran.len() == 2 && said.is_empty());
     }
 
     #[test]

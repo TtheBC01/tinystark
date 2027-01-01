@@ -5,7 +5,10 @@ are cards.
 
 Status on 2026-12-31: **approved by the owner as drafted, with each recommended
 [decision](#decisions-for-the-owner).** Steps [1](#step-1-built-a-card-by-its-number) and
-[2](#step-2-built-the-handing-out) are built; steps 3 and 4, the measuring, are not begun.
+[2](#step-2-built-the-handing-out) are built and
+[step 3 is measured](#step-3-measured-several-at-once-on-this-machine), with the rule for
+threads it chose built. Step 4, two cards on a rented machine, is not begun, and
+[decision 5](#decisions-for-the-owner) is the owner's to make now.
 It follows [the measurement on a rented card](DEVICE_COLUMNS.md#step-6-measured-a-card-that-holds-a-proof),
 whose figures it uses.
 
@@ -192,7 +195,7 @@ before and after.
 | --- | --- | --- |
 | 1 | **A card by its number.** The loader opens the card named; the names in Python and to the prover; the refusals. [Built](#step-1-built-a-card-by-its-number) | Every test passes as today with `CUDA` and with `CUDA:0`; `CUDA:1` is refused on this machine with the count in the message; `METAL:1` and `CPU:1` are refused. Proofs the same bytes, a proof's time unchanged |
 | 2 | **The handing out**, with devices named several times. The list, the order, the processes, the failure of one. [Built](#step-2-built-the-handing-out) | A chain proved on `CPU,CPU` and on `CUDA:0,CUDA:0` is the same bytes as proved in turn; a process made to fail fails the command and leaves no chain proof; a rerun goes on where it stopped. The CPU's tests light enough for CI |
-| 3 | **Measured here.** Two at once on the 3080 with the shares of its memory, and the threads for each process | A table, and the thread rule chosen from it |
+| 3 | **Measured here.** Two at once on the 3080 with the shares of its memory, and the threads for each process. [Measured](#step-3-measured-several-at-once-on-this-machine) | A table, and the thread rule chosen from it |
 | 4 | **Two cards**, on a rented machine. SmolLM2's chain on one card and on two, by `tools/card_run` with a device list | That the second card is the one used, every proof the same bytes, and the chain's seconds on one and two |
 
 ### Tests
@@ -456,6 +459,120 @@ repository and 2 that are a Mac's on the iMac. The unaltered copies passed first
 **What is not tested, and cannot be on a machine with one card**: two cards at once. Every
 test here of several devices is of one card named more than once, or of the CPU. Step 4 is
 where the second card is used.
+
+## Step 3, measured: several at once on this machine
+
+Measured on 2027-01-01 on this machine: an AMD Ryzen 7 3700X of 8 cores and 16 threads,
+60 GB, and one RTX 3080 of 10 GB. SmolLM2's segments under the draft parameters; every
+proof is the one on disk.
+
+**In one line.** On this machine several at once gain nothing: through the card it is
+slower than in turn, and on the processor a tenth faster at most. The card is too small to
+hold two proofs and the processor has eight cores. What the step was for it did settle:
+the processes are to divide the threads, and a shared card's memory is to be divided.
+
+**A middle segment, several at once**, each proof a process of the timing harness, two
+rounds. Seconds are a proof's own, apart from loading.
+
+| Through the 3080 | Threads each | Columns' room each | Seconds each | Columns moved out, each | Proofs against one at a time |
+| --- | --- | --- | --- | --- | --- |
+| 1 alone | 16 | 7.4 GB | 5.7 | 900 | 1.0 |
+| 1 alone | 8 | 7.4 GB | 5.2 to 5.3 | 900 | 1.09 |
+| 1 alone, with the room of one of two | 16 | 2.6 GB | 10.1 to 10.2 | 2,850 | 0.56 |
+| 2 at once | 16 | 2.5 to 2.6 GB | 14.2 to 14.5 | 2,900 to 3,600 | 0.79 |
+| 2 at once | 8 | 2.5 to 2.6 GB | 12.4 to 13.1 | 2,900 to 3,600 | 0.89 |
+| 2 at once, neither told of the other | 16 | 7.2 to 7.4 GB | 14.4 to 18.0 | 1,300 to 2,000 | 0.70 |
+| 3 at once | 16 | 0.9 to 1.0 GB | 22.6 to 24.1 | 4,700 to 5,400 | 0.73 |
+| 3 at once | 5 | 0.9 to 1.0 GB | 19.6 to 20.2 | 4,700 to 5,400 | 0.86 |
+
+| On the processor | Threads each | Seconds each | Proofs against one at a time |
+| --- | --- | --- | --- |
+| The CPU's kernels, 1 alone | 16 | 9.3 to 9.4 | 1.0 |
+| The CPU's kernels, 1 alone | 8 | 10.4 to 10.7 | 0.88 |
+| The CPU's kernels, 2 at once | 16 | 17.1 to 17.6 | 1.08 |
+| The CPU's kernels, 2 at once | 8 | 16.0 to 17.0 | 1.14 |
+| The SIMD backend, 1 alone | 16 | 9.0 to 9.1 | 1.0 |
+| The SIMD backend, 1 alone | 8 | 9.8 to 10.5 | 0.89 |
+| The SIMD backend, 2 at once | 16 | 17.7 to 18.2 | 1.01 |
+| The SIMD backend, 2 at once | 8 | 16.7 to 17.0 | 1.08 |
+
+**The chain's two largest at once**, the first segment and the argmax, which the handing
+out begins with: alone 14.6 and 10.2 seconds; at once 24.1 to 24.3 and 17.9 to 18.8 with
+16 threads each, 22.3 to 22.6 and 19.7 to 21.6 with 8. From the first begun to the last
+ended that is what the two take in turn, 24.8. Together they held 47 GB of the host's 60.
+
+**The whole chain**, by the prover's own command, seconds from its start to its end:
+
+| | Seconds |
+| --- | --- |
+| In turn, `CUDA` | 88.8, 89.0 |
+| Two at once, `CUDA:0,CUDA:0`, the threads divided, 8 each | 104.7, 105.2 |
+| Two at once, 16 threads each, as step 2 left it | 114.5, 115.3 |
+| Three at once, the threads divided, 5 each | 102.1 |
+
+**What the tables say.**
+
+- **The threads are to be divided.** Every row of two or three at once is quicker with the
+  threads divided than with every thread to each: by 5 to 6 parts in a hundred on the
+  processor, 11 through the card with two, 15 with three, and 9 on the whole chain. On the
+  rented machine of 14 threads it made no difference either way. Nowhere was it slower.
+  **The rule chosen, and built**: the processes at work at once are each given an equal
+  part of the machine's threads, one at least. Where the user has set `RAYON_NUM_THREADS`,
+  that is what each process goes by and the prover sets nothing.
+- **A shared card's memory is to be divided.** Two processes that each took the card for
+  their own were slower than two that shared it, 16.4 seconds a proof against 14.4, and
+  uneven. None failed.
+- **On a card that does not hold the proofs, sharing it loses.** The room alone does most
+  of it: one proof, by itself, with the room it has as one of two takes 10.1 seconds where
+  5.7, its columns moved out three times as often. Two at once then take 12.8 each at best.
+  On the rented card of 48 GB, which held four, two at once were 1.6 times the proofs.
+- **On this processor two at once gain a tenth.** Eight cores are what there is. A machine
+  with more may gain more, and this says nothing of one.
+- **One proof with half the threads**: through the card it was quicker here, 5.25 seconds
+  against 5.71, and on the processor slower by a tenth. Sixteen threads on eight cores are
+  not sixteen cores.
+- **Host memory is the other limit here.** Two of the chain's segments at once held up to
+  47 GB through the card. On the processor the same two would want 50 GB, and were not
+  tried together.
+
+**What it says of two cards**, which is step 4's to measure: each process has a card of
+its own, whole, so nothing of the room is lost; what is left is the processor's share.
+Half the threads cost a proof nothing through this card and 7 to 18 parts in a hundred on
+the rented machine. The estimate of 1.85 times the proofs for two cards stands, and is
+still an estimate.
+
+**What was built in this step.** The rule for threads, in the scheduler, with its tests:
+the part each process is given for any number of places and proofs; that what the user set
+is left alone and is read; that each process's command carries it. The handing out of
+step 2 moved from the command into the scheduler with it, so that the whole of it is
+tested with no prover: each proof once, the devices, the flag, what is said of a failure
+and of what was never started.
+
+**What was run on the finished source.**
+
+| Where | Result |
+| --- | --- |
+| The library's tests and the devices' own through the 3080 named `CUDA:0`, release | 569 passed |
+| Every test of the prover on the CPU's kernels, release | 631 passed |
+| The default build, release and debug | 483 passed |
+| Python, every test not marked slow, on the default build | 1,817 passed, 46 skipped |
+| Python through the card, the three files of devices, backends and chains, with the slow tests | 36 passed |
+| The iMac: the default build; the library's tests and the devices' own named `METAL:0` | 483 and 564 passed |
+
+Lint passes for the three builds, and the verifier alone still builds. The kernels and the
+proofs are as step 2's whole matrix left them: nothing of them changed.
+
+**Each new condition was removed or changed in turn**, 14 of them, with the tests that moved
+with the handing out: all 14 are caught by the scheduler's own tests, with no prover.
+
+**Timing.** The chain in turn is what it was, 88.8 and 89.0 seconds where 87.2 to 91.0. Two
+at once is 105 where 115 to 116.
+
+**For [decision 5](#decisions-for-the-owner)**, more than one proof on a card, for users.
+It is there now: a device named twice. It pays on a card that holds the proofs and loses
+on one that does not, by a fifth here. *Recommended:* leave it as it is, done only when a
+device is named twice, never unasked, and said in the documentation with both figures.
+Nothing more would be built.
 
 ## Decisions for the owner
 
